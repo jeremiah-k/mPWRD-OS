@@ -214,10 +214,12 @@ read_password() {
 			else
 				prompt=''
 			fi
-		else
+		elif [[ $char != *[![:print:]]* ]]; then
 			charcount=$((charcount + 1))
 			prompt='*'
 			password+="$char"
+		else
+			prompt=''
 		fi
 	done
 
