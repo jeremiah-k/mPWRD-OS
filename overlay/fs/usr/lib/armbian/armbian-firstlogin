@@ -19,6 +19,7 @@
 check_abort() {
 
 	echo -e "\nDisabling user account creation procedure\n"
+	stty echo 2> /dev/null
 	rm -f /root/.not_logged_in_yet
 	if [[ ${USER_SHELL} == zsh ]]; then
 		printf "\nYou selected \e[0;91mZSH\x1B[0m as your default shell. If you want to use it right away, please logout and login! \n\n"
@@ -27,6 +28,11 @@ check_abort() {
 	exit 0
 
 }
+
+# One interrupt handler for the whole procedure: every prompt below runs
+# with the terminal in a non-default state at some point, and piecemeal
+# ignore and restore toggling left whole sections where Ctrl-C was dead.
+trap check_abort INT
 
 mask2cidr() {
 	nbits=0
@@ -899,7 +905,6 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 
 	[[ -z "$PRESET_ROOT_PASSWORD" ]] && echo "" # empty line
 
-	trap '' 2
 	REPEATS=3
 	while [ -f "/root/.not_logged_in_yet" ]; do
 		. /root/.not_logged_in_yet
@@ -968,7 +973,6 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		fi
 		[[ "$REPEATS" -eq 0 ]] && exit
 	done
-	trap - INT TERM EXIT
 
 	# display support status
 	if [ "$IMAGE_TYPE" != "nightly" ]; then
@@ -990,11 +994,7 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 	fi
 
 	# ask user to select shell
-	trap '' 2
 	set_shell || exit 1
-	trap - INT TERM EXIT
-
-	trap check_abort INT
 
 	if [ -f "/root/.not_logged_in_yet" ]; then
 		[[ -z "${PRESET_USER_NAME}" ]] && echo -e "\nCreating a new user account. Press <Ctrl-C> to abort"
@@ -1005,12 +1005,9 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 			exit 1
 		fi
 	fi
-	trap - INT TERM EXIT
 
 	# ask user to select automated locales or not
-	trap '' 2
 	set_timezone_and_locales || exit 1
-	trap - INT TERM EXIT
 
 	if [[ ${USER_SHELL} == zsh ]]; then
 		printf "\nYou selected \e[0;91mZSH\x1B[0m as your default shell. If you want to use it right away, please logout and login! \n\n"
