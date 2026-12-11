@@ -498,7 +498,7 @@ set_timezone_and_locales() {
 
 	readarray -t options <<< "${LOCALES}"
 
-	if [ -z $PRESET_LOCALE ];then
+	if [ -z "${PRESET_LOCALE}" ];then
 		# when having more locales, prompt for choosing one
 		if [[ "${#options[@]}" -gt 1 ]]; then
 			options+=("Skip generating locales")
@@ -517,7 +517,7 @@ set_timezone_and_locales() {
 
 	if [[ "${LOCALES}" != *Skip* ]]; then
 
-		if [ -z $PRESET_TIMEZONE ];then
+		if [ -z "${PRESET_TIMEZONE}" ];then
 			# if TZDATA was not detected, we need to select one
 			if [[ -z ${TZDATA} ]]; then
 				TZDATA=$(tzselect | tail -1)
