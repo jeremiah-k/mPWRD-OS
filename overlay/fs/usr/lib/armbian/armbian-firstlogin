@@ -488,6 +488,14 @@ set_timezone_and_locales() {
 	# UTF8 is not present everywhere so check again in case it returns empty value
 	[[ -z "$LOCALES" ]] && LOCALES=$(grep territory /usr/share/i18n/locales/* | grep _"$CCODE" | cut -d ":" -f 1 | cut -d "/" -f 6 |
 		xargs -I{} grep {} /usr/share/i18n/SUPPORTED | cut -d " " -f 1)
+	# Without a usable region no locale list can be built. Skip locale and
+	# timezone setup entirely: the rewrites below would empty the default
+	# locale, uncomment every entry in locale.gen, and leave locale-gen
+	# compiling the whole supported set on low-memory boards.
+	if [[ -z "${LOCALES}" || -z "${CCODE:-}" ]]; then
+		return 0
+	fi
+
 	readarray -t options <<< "${LOCALES}"
 
 	if [ -z $PRESET_LOCALE ];then
