@@ -518,6 +518,11 @@ set_timezone_and_locales() {
 	# locale, uncomment every entry in locale.gen, and leave locale-gen
 	# compiling the whole supported set on low-memory boards.
 	if [[ -z "${LOCALES}" || -z "${CCODE:-}" ]]; then
+		echo ""
+		echo "Timezone and locale setup skipped because no usable region was detected."
+		echo "Configure them later with 'armbian-config' (Personal -> Timezone/Locale), or:"
+		echo "    timedatectl set-timezone <Area/Location>"
+		echo "    locale-gen <locale>; update-locale LANG=<locale>"
 		return 0
 	fi
 
