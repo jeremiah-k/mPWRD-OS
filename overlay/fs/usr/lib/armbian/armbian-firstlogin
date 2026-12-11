@@ -474,6 +474,23 @@ set_timezone_and_locales() {
 	# without a usable argument, which compiles every locale in locale.gen.
 	[[ "${TZDATA}" == "null" || -z "${TZDATA}" ]] && unset TZDATA CCODE
 
+	# Detection can also be refused or answered too late. Offer manual entry
+	# so configuration still happens on first login; an empty answer keeps
+	# the skip path below.
+	if [[ -z "${CCODE:-}" ]]; then
+		while true; do
+			read -r -p "Location could not be detected. Enter your country code (e.g. US), or press Enter to skip: " response
+			response="${response^^}"
+			if [[ -z "${response}" ]]; then
+				break
+			elif [[ "${response}" =~ ^[A-Z]{2}$ ]]; then
+				CCODE="${response}"
+				break
+			fi
+			echo "Please enter a two-letter country code, or press Enter to skip."
+		done
+	fi
+
 	unset response
 	while [[ ! "${response}" =~ ^(Y|y|N|n)$ ]]; do
 		if [ -z "${SET_LANG_BASED_ON_LOCATION}" ] && [ -n "${TZDATA}" ];then
