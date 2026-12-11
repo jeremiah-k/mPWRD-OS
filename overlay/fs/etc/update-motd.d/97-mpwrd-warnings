@@ -20,3 +20,13 @@ if [[ -z "$(find /etc/meshtasticd/config.d -mindepth 1 -maxdepth 1 2>/dev/null)"
     echo " Run ${GREEN}${BOLD}mpwrd-menu${RESET} to configure this device."
   fi
 fi
+
+# Remind when timezone and locale were never configured, e.g. skipped
+# during first login because the location could not be detected.
+if [ "$(cat /etc/timezone 2>/dev/null)" = "Etc/UTC" ] && \
+   grep -qsE '^LANG=("?)C(\.UTF-8)?("?)$' /etc/default/locale; then
+  echo ""
+  echo " ${YELLOW}Timezone/locale not configured!${RESET}"
+  echo " Set them with ${GREEN}${BOLD}armbian-config${RESET} (Personal -> Timezone/Locale), or:"
+  echo "   ${GREEN}${BOLD}timedatectl set-timezone <Area/Location>${RESET}"
+fi
