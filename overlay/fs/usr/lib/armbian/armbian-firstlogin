@@ -527,7 +527,7 @@ set_timezone_and_locales() {
 			TZDATA=$PRESET_TIMEZONE
 		fi
 
-		timedatectl set-timezone "${TZDATA}"
+		timedatectl set-timezone "${TZDATA}" || true
 		dpkg-reconfigure --frontend=noninteractive tzdata > /dev/null 2>&1
 
 		# change default locales (atomic write)
