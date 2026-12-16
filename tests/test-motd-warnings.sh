@@ -76,6 +76,14 @@ run_case "configured locale clears marker" \
 run_case "timezone-only config keeps warning" \
   "Europe/Berlin" "LANG=en_US.UTF-8" yes yes yes
 
+# A missing or unusable locale file cannot establish successful setup.
+run_case "missing locale preserves pending marker" \
+  "Etc/UTC" "" yes yes yes
+run_case "invalid LANG preserves pending marker" \
+  "Etc/UTC" 'LANG="broken' yes yes yes
+run_case "ambiguous LANG preserves pending marker" \
+  "Etc/UTC" $'LANG=C.UTF-8\nLANG=de_DE.UTF-8' yes yes yes
+
 if [ "$failures" -eq 0 ]; then
   echo "all cases passed"
   exit 0

@@ -34,7 +34,15 @@ fi
 root="${MPWRD_SYSROOT:-}"
 pending="${root}/var/lib/mpwrd/timezone-locale-pending"
 if [ -e "${pending}" ]; then
-  if grep -qsE '^LANG=("?)(C(\.UTF-8)?|en_US\.UTF-8)("?)$' "${root}/etc/default/locale"; then
+  # An absent, unreadable, or ambiguous LANG is not evidence of setup.
+  # Do not source the file: only inspect a single ordinary LANG assignment.
+  lang="$(grep -sE '^LANG=' "${root}/etc/default/locale")" || lang=""
+  if [[ "$lang" =~ ^LANG=(\"([A-Za-z0-9_.@-]+)\"|([A-Za-z0-9_.@-]+))$ ]]; then
+    locale_value="${BASH_REMATCH[2]}${BASH_REMATCH[3]}"
+  else
+    locale_value=""
+  fi
+  if [[ -z "$locale_value" || "$locale_value" == C || "$locale_value" == C.UTF-8 || "$locale_value" == en_US.UTF-8 ]]; then
     echo ""
     echo " ${YELLOW}Timezone/locale not configured!${RESET}"
     echo " Set them with ${GREEN}${BOLD}armbian-config${RESET} (Personal -> Timezone/Locale), or:"
