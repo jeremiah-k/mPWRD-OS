@@ -23,10 +23,22 @@ fi
 
 # Remind when timezone and locale were never configured, e.g. skipped
 # during first login because the location could not be detected.
-if [ "$(cat /etc/timezone 2>/dev/null)" = "Etc/UTC" ] && \
-   grep -qsE '^LANG=("?)C(\.UTF-8)?("?)$' /etc/default/locale; then
-  echo ""
-  echo " ${YELLOW}Timezone/locale not configured!${RESET}"
-  echo " Set them with ${GREEN}${BOLD}armbian-config${RESET} (Personal -> Timezone/Locale), or:"
-  echo "   ${GREEN}${BOLD}timedatectl set-timezone <Area/Location>${RESET}"
+# First login drops /var/lib/mpwrd/timezone-locale-pending when it
+# skips that setup and removes it once the timezone or locale is
+# configured. The warning only appears while the marker exists and the
+# defaults still apply, so machines intentionally kept on the defaults
+# can dismiss the notice for good by removing the marker.
+root="${MPWRD_SYSROOT:-}"
+pending="${root}/var/lib/mpwrd/timezone-locale-pending"
+if [ -e "${pending}" ]; then
+  if [ "$(cat "${root}/etc/timezone" 2>/dev/null)" = "Etc/UTC" ] && \
+     grep -qsE '^LANG=("?)C(\.UTF-8)?("?)$' "${root}/etc/default/locale"; then
+    echo ""
+    echo " ${YELLOW}Timezone/locale not configured!${RESET}"
+    echo " Set them with ${GREEN}${BOLD}armbian-config${RESET} (Personal -> Timezone/Locale), or:"
+    echo "   ${GREEN}${BOLD}timedatectl set-timezone <Area/Location>${RESET}"
+    echo " ${GREY}Keeping the defaults? Remove ${pending} to dismiss.${RESET}"
+  else
+    rm -f "${pending}" 2>/dev/null
+  fi
 fi
