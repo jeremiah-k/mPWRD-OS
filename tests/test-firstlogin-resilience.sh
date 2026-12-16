@@ -264,6 +264,12 @@ out=$(sandbox_run '
 	assert_eq 1 "$?" "invalid octet fails"
 	mask2cidr "not-a-mask" > /dev/null 2>&1
 	assert_eq 1 "$?" "garbage input fails"
+	assert_eq "16" "$(mask2cidr 255.255.0.0)" "trailing-zero mask converts"
+	assert_eq "8" "$(mask2cidr 255.0.0.0)" "/8 mask converts"
+	mask2cidr 255.0.255.0 > /dev/null 2>&1
+	assert_eq 1 "$?" "interior-zero mask rejected"
+	mask2cidr 0.255.0.0 > /dev/null 2>&1
+	assert_eq 1 "$?" "bits after zero octet rejected"
 	sandbox_result
 ')
 report "mask2cidr status and output handling" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"

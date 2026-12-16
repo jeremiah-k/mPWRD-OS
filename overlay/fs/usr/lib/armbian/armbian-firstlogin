@@ -59,7 +59,7 @@ mask2cidr() {
 	# Print the CIDR prefix for a dotted netmask. Diagnostics go to stderr
 	# and a bad mask fails with nonzero status so callers stop before a
 	# broken address reaches a Netplan file.
-	local nbits=0 dec
+	local nbits=0 dec seen_zero=""
 	local -a octets=()
 	if ! IFS=. read -r -a octets <<< "${1:-}" || [[ ${#octets[@]} -ne 4 ]]; then
 		echo "Error: '${1:-}' is not a dotted netmask" >&2
@@ -79,6 +79,14 @@ mask2cidr() {
 			*) echo "Error: '$dec' in '${1}' is not recognised" >&2
 				return 1
 		esac
+		# A valid netmask never sets bits again after a zero octet; masks
+		# like 255.0.255.0 would otherwise silently become a wrong prefix.
+		if [[ "$dec" == 0 ]]; then
+			seen_zero=1
+		elif [[ -n "${seen_zero}" ]]; then
+			echo "Error: '${1}' sets bits after a zero octet" >&2
+			return 1
+		fi
 	done
 	echo "$nbits"
 }
