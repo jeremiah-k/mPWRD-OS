@@ -23,16 +23,18 @@ fi
 
 # Remind when timezone and locale were never configured, e.g. skipped
 # during first login because the location could not be detected.
-# First login drops /var/lib/mpwrd/timezone-locale-pending when it
-# skips that setup and removes it once the timezone or locale is
-# configured. The warning only appears while the marker exists and the
-# defaults still apply, so machines intentionally kept on the defaults
-# can dismiss the notice for good by removing the marker.
+# First login writes /var/lib/mpwrd/timezone-locale-pending when it
+# skips that setup, and removes it after a successful setup. Here the
+# marker triggers the warning only while the locale is still a shipped
+# default (C, C.UTF-8, en_US.UTF-8); a locale configured past that set
+# clears a leftover marker instead of warning. Machines intentionally
+# kept on the defaults can dismiss the notice for good by removing the
+# marker. The image inherits the build host's timezone, so the timezone
+# plays no part in this check.
 root="${MPWRD_SYSROOT:-}"
 pending="${root}/var/lib/mpwrd/timezone-locale-pending"
 if [ -e "${pending}" ]; then
-  if [ "$(cat "${root}/etc/timezone" 2>/dev/null)" = "Etc/UTC" ] && \
-     grep -qsE '^LANG=("?)C(\.UTF-8)?("?)$' "${root}/etc/default/locale"; then
+  if grep -qsE '^LANG=("?)(C(\.UTF-8)?|en_US\.UTF-8)("?)$' "${root}/etc/default/locale"; then
     echo ""
     echo " ${YELLOW}Timezone/locale not configured!${RESET}"
     echo " Set them with ${GREEN}${BOLD}armbian-config${RESET} (Personal -> Timezone/Locale), or:"

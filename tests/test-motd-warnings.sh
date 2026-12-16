@@ -62,11 +62,19 @@ run_case "pending defaults warn" \
 run_case "pending defaults warn, unquoted LANG=C" \
   "Etc/UTC" "LANG=C" yes yes yes
 
-# Marker but either setting since configured: clear the marker, silent.
-run_case "configured timezone clears marker" \
-  "Europe/Berlin" "LANG=C" yes no no
+# Stock images: the build ships the host timezone and en_US.UTF-8, so
+# the marker must survive the first render on exactly that state.
+run_case "pending shipped defaults warn" \
+  "America/Chicago" 'LANG="en_US.UTF-8"' yes yes yes
+run_case "pending shipped defaults warn, unquoted" \
+  "Etc/UTC" "LANG=en_US.UTF-8" yes yes yes
+
+# Marker with a configured locale: clear the marker, silent. Timezone
+# changes alone keep the warning until the marker is dismissed.
 run_case "configured locale clears marker" \
-  "Etc/UTC" "LANG=en_US.UTF-8" yes no no
+  "Etc/UTC" "LANG=de_DE.UTF-8" yes no no
+run_case "timezone-only config keeps warning" \
+  "Europe/Berlin" "LANG=en_US.UTF-8" yes yes yes
 
 if [ "$failures" -eq 0 ]; then
   echo "all cases passed"
