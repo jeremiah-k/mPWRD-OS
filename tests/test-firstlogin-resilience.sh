@@ -580,6 +580,33 @@ SH
 ')
 report "add_user drops the recovery record when useradd leaves no account" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
+out=$(sandbox_run '
+	: > /root/.not_logged_in_yet
+	export PASSWD_STATUS=1
+	PRESET_USER_NAME=carol
+	PRESET_USER_PASSWORD=pw12345
+	# Subshell: the attempt-limit exit must end add_user, not this sandbox.
+	( add_user < /dev/null > /dev/null 2>&1 )
+	assert_eq 1 "$?" "failing preset password stops setup instead of looping"
+	grep -q "^carol:x:1001:" /etc/passwd
+	assert_eq 0 "$?" "account was created before the password failure"
+	assert_eq "carol" "$(head -n 1 /var/lib/mpwrd/firstlogin-user)" "recovery record written for retry"
+	assert_eq "3" "$(grep -c "^passwd carol" "$SHIMLOG")" "exactly three bounded attempts, then exit"
+	sandbox_result
+')
+report "add_user preset password failure exits non-zero" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+
+out=$(sandbox_run '
+	: > /root/.not_logged_in_yet
+	# Subshell: the attempt-limit exit must end add_user, not this sandbox.
+	( add_user < <(printf "bob\n\n\n\n\n\n\n\n\n") > /dev/null 2>&1 )
+	assert_eq 1 "$?" "empty password attempts are bounded and exit non-zero"
+	assert_eq "0" "$(grep -c "^passwd" "$SHIMLOG")" "empty entries never reach passwd"
+	assert_no_file "/home/bob" "no account without a password"
+	sandbox_result
+')
+report "add_user empty password attempts exhaust and exit" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+
 # --- summary ----------------------------------------------------------------
 if [[ $failures -eq 0 ]]; then
 	echo "PASS: all firstlogin resilience cases green"

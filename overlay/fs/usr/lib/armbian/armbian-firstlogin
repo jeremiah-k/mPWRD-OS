@@ -980,7 +980,7 @@ add_user() {
 			password="$PRESET_USER_PASSWORD"
 		fi
 		second_input="$password"
-		if [[ "$first_input" == "$second_input" ]]; then
+		if [[ "$first_input" == "$second_input" && -n "$first_input" ]]; then
 			# minimal images might not have this
 			if command -v cracklib-check > /dev/null 2>&1; then
 				result="$(cracklib-check <<< "$password")"
@@ -1027,18 +1027,20 @@ add_user() {
 				fetch_authorized_keys "${PRESET_USER_KEY}" "${_f}" "$RealUserName:$RealUserName" || return 1
 			fi
 
-			# first_input is guaranteed non-empty here; empty entries are
-			# rejected below instead of reaching `passwd -d`, which would
-			# delete the account password.
+			# first_input is non-empty here (empty entries are rejected
+			# below); a failed passwd must not continue setup with the old
+			# password or a locked account. Check the attempt limit before
+			# retrying: `continue` skips the check at the loop's bottom, so
+			# an unchecked decrement here would retry forever.
 			if ! (
 				echo "$first_input"
 				echo "$second_input"
 			) | passwd "$RealUserName" > /dev/null 2>&1; then
 				echo -e "\n\e[0;31mError:\e[0m failed to set the password for ${RealUserName}. Try again [${REPEATS}]."
 				REPEATS=$((REPEATS - 1))
+				[[ "$REPEATS" -eq 0 ]] && { echo -e "\n\e[0;31mError:\e[0m too many attempts; setup will resume on the next login." >&2; exit 1; }
 				continue
 			fi
-
 
 			# Pre-create docker group to ensure user membership is set up before Docker installation.
 			# (docker-ce package creates this group automatically during postinst, but we create it early
@@ -1084,10 +1086,13 @@ add_user() {
 			fi
 			break
 		elif [[ -z "$first_input" ]]; then
-			# Two empty inputs must never remove password protection.
+			# Two empty inputs must never remove password protection (the
+			# match branch above requires a non-empty entry).
 			echo -e "Rejected - password cannot be empty. Try again [${REPEATS}]."
 			REPEATS=$((REPEATS - 1))
-		elif [[ -n $password ]]; then
+		else
+			# Any remaining combination is a mismatch (including an empty
+			# repeat), and must consume an attempt like any other rejection.
 			echo -e "Rejected - \e[0;31mpasswords do not match.\x1B[0m Try again [${REPEATS}]."
 			REPEATS=$((REPEATS - 1))
 		fi
