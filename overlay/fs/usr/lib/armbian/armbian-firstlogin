@@ -22,14 +22,14 @@
 
 check_abort() {
 
-	echo -e "\nDisabling user account creation procedure\n"
+	# An interrupt is not an opt-out: the pending marker stays in place and
+	# setup reruns on the next login. Skipping first-login setup permanently
+	# is a separate, explicit action: log in as root and remove
+	# /root/.not_logged_in_yet.
+	echo -e "\nSetup interrupted. It will resume on the next login.\n"
 	stty echo 2> /dev/null
-	rm -f /root/.not_logged_in_yet
-	if [[ ${USER_SHELL} == zsh ]]; then
-		printf "\nYou selected \e[0;91mZSH\x1B[0m as your default shell. If you want to use it right away, please logout and login! \n\n"
-	fi
 	trap - INT
-	exit 0
+	exit 130
 
 }
 
@@ -786,7 +786,7 @@ add_user() {
 			echo -e "Rejected - \e[0;31mpasswords do not match.\x1B[0m Try again [${REPEATS}]."
 			REPEATS=$((REPEATS - 1))
 		fi
-		[[ "$REPEATS" -eq 0 ]] && exit 0
+		[[ "$REPEATS" -eq 0 ]] && { echo -e "\n\e[0;31mError:\e[0m too many attempts; setup will resume on the next login." >&2; exit 1; }
 	done
 
 }
@@ -999,7 +999,7 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 			echo -e "Rejected - \e[0;31mpasswords do not match.\x1B[0m Try again [${REPEATS}]."
 			REPEATS=$((REPEATS - 1))
 		fi
-		[[ "$REPEATS" -eq 0 ]] && exit
+		[[ "$REPEATS" -eq 0 ]] && { echo -e "\n\e[0;31mError:\e[0m too many attempts; setup will resume on the next login." >&2; exit 1; }
 	done
 
 	# display support status
