@@ -815,18 +815,54 @@ add_profile_sync_settings() {
 	systemctl --user start psd.service > /dev/null 2>&1
 }
 
+repair_home_if_incomplete() {
+	# A prior run can stop between account creation and a complete, user-
+	# owned home. Retry the skeleton copy and ownership repair whenever the
+	# directory is missing or not owned by the user; report success only
+	# after both operations succeeded.
+	local user=$1
+	local home="/home/${user}"
+	if [[ ! -d "${home}" ]]; then
+		mkdir -p -- "${home}" || return 1
+	fi
+	if [[ "$(stat -c %U -- "${home}" 2> /dev/null)" != "${user}" ]]; then
+		cp -r /etc/skel/. "${home}/" 2> /dev/null || return 1
+		chown -R "${user}:${user}" "${home}" || return 1
+		echo -e "Repaired missing or incomplete home directory for \e[0;92m${user}\e[0m."
+	fi
+	return 0
+}
+
 add_user() {
 	read -r -t 0 _
 	REPEATS=3
 
-	# Power-loss re-run: detect existing regular user, skip username prompt
+	# Power-loss re-run: an account created by an earlier run of this
+	# procedure is recorded durably under /var/lib/mpwrd. Only that record
+	# authorizes reusing an existing account; anything else (root, system
+	# users, an account baked into an image) must not have its credentials,
+	# groups or home touched by first login.
+	local recovery_user=""
+	if [[ -r "${FIRSTLOGIN_USER_RECORD}" ]]; then
+		recovery_user=$(head -n 1 "${FIRSTLOGIN_USER_RECORD}" 2> /dev/null | tr -d '[:space:]')
+	fi
+
 	local existing_user
 	existing_user=$(awk -F: '$3 >= 1000 && $1 != "nobody" {print $1; exit}' /etc/passwd)
 	if [ -n "${existing_user}" ]; then
+		if [[ -z "${recovery_user}" || "${existing_user}" != "${recovery_user}" ]]; then
+			echo -e "\n\e[0;31mError:\e[0m existing account '${existing_user}' was not created by this setup. First login will not modify it."
+			echo "Log in as root and remove /root/.not_logged_in_yet to skip setup, or remove the account to retry."
+			return 1
+		fi
 		RealUserName="${existing_user}"
 		username="${existing_user}"
+		# The record can also lag an interrupted home creation; the repair
+		# branch below reruns copy and ownership until both succeeded.
 		echo -e "Detected existing user \e[0;92m$RealUserName\x1B[0m from previous setup, reusing."
 	else
+		# Stale record without an account: the creation never happened.
+		rm -f -- "${FIRSTLOGIN_USER_RECORD}"
 	while [ -f "/root/.not_logged_in_yet" ]; do
 		[[ -z "${PRESET_USER_NAME}" ]] && echo -e "\nPlease provide a username (eg. your first name): \c"
 		if [ -z "$PRESET_USER_NAME" ];then
@@ -841,18 +877,36 @@ add_user() {
 
 		RealUserName="$(echo "$username" | tr '[:upper:]' '[:lower:]' | tr -d -c '[:alnum:]')"
 		[ -z "$RealUserName" ] && return
+		if [[ "${RealUserName}" == "root" ]]; then
+			# root always exists; entering it here would run the new-user
+			# password operation against root.
+			echo -e "\n\e[0;91mError\e[0m: 'root' cannot be used; root credentials are configured in the previous step."
+			if [ -n "$PRESET_USER_NAME" ]; then
+				return 1
+			fi
+			continue
+		fi
 		if ! id "$RealUserName" > /dev/null 2>&1; then
-			break
-		elif [ ! -d "/home/$RealUserName" ]; then
-			# Partially created user from a prior interrupted run: break and let
-			# the home-repair branch below recover it. Without this, PRESET_USER_NAME
-			# would loop forever on "already exists".
+			# Record the intended account before creating it: an interruption
+			# between useradd and the end of setup must resume as recovery,
+			# not as a collision with an unknown account.
+			mkdir -p "${MPWRD_STATE_DIR}" || return 1
+			printf '%s\n' "${RealUserName}" > "${FIRSTLOGIN_USER_RECORD}" || return 1
+			chown root:root "${FIRSTLOGIN_USER_RECORD}" 2> /dev/null
+			chmod 0644 "${FIRSTLOGIN_USER_RECORD}" 2> /dev/null
 			break
 		else
+			# Existing account without a matching recovery record: never
+			# modify it. This covers root, system users, and accounts that
+			# were not created by first login.
 			echo -e "Username \e[0;31m$RealUserName\x1B[0m already exists on the system."
+			if [ -n "$PRESET_USER_NAME" ]; then
+				return 1
+			fi
 		fi
 	done
 	fi
+
 
 	# Set default user login icon
 	set_user_icon "$RealUserName"
@@ -889,21 +943,21 @@ add_user() {
 			fi
 
 			# Skip user creation if already exists (power-loss re-run). If the user
-			# exists but home is missing (passwd written, home creation interrupted),
-			# rebuild it from /etc/skel with correct ownership so the user can log in.
+			# exists but home is missing or not owned by them (skeleton copy or
+			# ownership repair interrupted), retry both so the user can log in.
 			if ! id "$RealUserName" > /dev/null 2>&1; then
 				# useradd (Essential, from passwd) instead of adduser (optional on
 				# Debian forky+, absent from minimal images). --user-group mirrors
 				# adduser's per-user group; --create-home copies /etc/skel; login shell
 				# comes from SHELL_PATH (set_shell ran first). Password is disabled here
 				# and set right below, same as adduser --disabled-password.
+				# A failure that still left the account row keeps the recovery
+				# record, so the next run resumes instead of colliding with it.
 				useradd --create-home --home-dir /home/"$RealUserName" --shell "$SHELL_PATH" \
-					--comment "$RealName" --user-group "$RealUserName" || return 1
-			elif [ ! -d "/home/$RealUserName" ]; then
-				mkdir -p /home/"$RealUserName" || return 1
-				cp -r /etc/skel/. /home/"$RealUserName"/ 2>/dev/null || return 1
-				chown -R "$RealUserName:$RealUserName" /home/"$RealUserName" || return 1
-				echo -e "Repaired missing home directory for \e[0;92m$RealUserName\x1B[0m."
+					--comment "$RealName" --user-group "$RealUserName" \
+					|| { id "$RealUserName" > /dev/null 2>&1 || rm -f -- "${FIRSTLOGIN_USER_RECORD}"; return 1; }
+			elif ! repair_home_if_incomplete "$RealUserName"; then
+				return 1
 			fi
 
 			# download and add SSH key if defined
