@@ -1155,18 +1155,16 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 	systemctl daemon-reload
 
 	declare desktop_dm="none"
-	declare -i desktop_is_sddm=0 desktop_is_lightdm=0 desktop_is_gdm3=0
+	declare -i request_console_logout=0
+
 	if [[ -f /usr/bin/sddm ]]; then
 		desktop_dm="sddm"
-		desktop_is_sddm=1
 	fi
 	if [[ -f /usr/sbin/lightdm ]]; then
 		desktop_dm="lightdm"
-		desktop_is_lightdm=1
 	fi
 	if [[ -f /usr/sbin/gdm3 ]]; then
 		desktop_dm="gdm3"
-		desktop_is_gdm3=1
 	fi
 
 	echo -e "\nWaiting for system to finish booting ..."
@@ -1428,16 +1426,23 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		else
 			echo -e "\n\e[1m\e[39mNow starting desktop environment...\x1B[0m\n"
 			sleep 1
-			service lightdm start 2> /dev/null
+			# A failed start must not pass for success: stop before consuming
+			# autologin state so first login can resume on the next login.
+			if ! service lightdm start 2> /dev/null; then
+				echo -e "\n\e[0;31mError:\e[0m failed to start lightdm; first login will resume on the next login." >&2
+				exit 1
+			fi
 			if [ -f /root/.desktop_autologin ]; then
 				rm /root/.desktop_autologin
 			else
 				systemctl -q enable armbian-disable-autologin.timer
 				systemctl start armbian-disable-autologin.timer
 			fi
-			# logout if logged at console
-			who -la | grep root | grep -q tty1 && exit 1
+			# Record the logout request; it happens only after provisioning
+			# completed and the marker was removed, at the end of this script.
+			who -la | grep root | grep -q tty1 && request_console_logout=1
 		fi
+
 
 	elif [[ "${desktop_dm}" == "gdm3" ]] && [ -n "$RealName" ]; then
 		# 1st run goes without login
@@ -1457,7 +1462,10 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		else
 			echo -e "\n\e[1m\e[39mNow starting desktop environment...\x1B[0m\n"
 			sleep 1
-			service gdm3 start 2> /dev/null
+			if ! service gdm3 start 2> /dev/null; then
+				echo -e "\n\e[0;31mError:\e[0m failed to start gdm3; first login will resume on the next login." >&2
+				exit 1
+			fi
 			if [ -f /root/.desktop_autologin ]; then
 				rm /root/.desktop_autologin
 			else
@@ -1466,9 +1474,11 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 					sed -i "s/AutomaticLoginEnable.*/AutomaticLoginEnable = false/" /etc/gdm3/custom.conf
 				) &
 			fi
-			# logout if logged at console
-			who -la | grep root | grep -q tty1 && exit 1
+			# Record the logout request; it happens only after provisioning
+			# completed and the marker was removed, at the end of this script.
+			who -la | grep root | grep -q tty1 && request_console_logout=1
 		fi
+
 	elif [[ "${desktop_dm}" == "sddm" ]] && [ -n "$RealName" ]; then
 
 		# create default sddm config
@@ -1489,15 +1499,23 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 			User=$RealUserName
 		EOF
 		echo -e "\n\e[1m\e[39mNow starting desktop environment via ${desktop_dm}...\x1B[0m\n"
-		systemctl enable --now sddm 2> /dev/null
+		if ! systemctl enable --now sddm 2> /dev/null; then
+			echo -e "\n\e[0;31mError:\e[0m failed to start sddm; first login will resume on the next login." >&2
+			exit 1
+		fi
 
 		if [ -f /root/.desktop_autologin ]; then
 				rm /root/.desktop_autologin
 		else
+			# `enable` alone only creates the symlink and does not start the
+			# timer; start it too so temporary autologin is disabled this boot.
 			systemctl -q enable armbian-disable-autologin.timer
+			systemctl start armbian-disable-autologin.timer
 		fi
-		# logout if logged at console
-		who -la | grep root | grep -q tty1 && exit 1
+		# Record the logout request; it happens only after provisioning
+		# completed and the marker was removed, at the end of this script.
+		who -la | grep root | grep -q tty1 && request_console_logout=1
+
 
 	else
 		# no display manager detected -> clear screen and show motd
