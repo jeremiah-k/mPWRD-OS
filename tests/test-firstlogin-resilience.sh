@@ -15,8 +15,8 @@ failures=0
 bash -n "$SCRIPT" || exit 1
 
 if ! unshare -rm true 2> /dev/null; then
-	echo "SKIP: unprivileged mount namespaces (unshare -rm) are unavailable; tests cannot run sandboxed."
-	exit 0
+	echo "SKIP: unprivileged mount namespaces (unshare -rm) are unavailable; NO tests ran." >&2
+	exit 77
 fi
 
 # Throwaway sandbox support
@@ -273,6 +273,46 @@ out=$(sandbox_run '
 	sandbox_result
 ')
 report "mask2cidr status and output handling" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+
+# --- pending marker settle ---------------------------------------------------
+out=$(sandbox_run '
+	mark_timezone_locale_pending
+	LOCALES=""
+	TZDATA=""
+	settle_timezone_locale_pending
+	assert_file /var/lib/mpwrd/timezone-locale-pending "nothing configured keeps the marker"
+	mark_timezone_locale_pending
+	LOCALES=de_DE.UTF-8
+	TZDATA=""
+	settle_timezone_locale_pending
+	assert_no_file /var/lib/mpwrd/timezone-locale-pending "configured locale clears the marker"
+	mark_timezone_locale_pending
+	LOCALES=""
+	TZDATA=Etc/UTC
+	settle_timezone_locale_pending
+	assert_no_file /var/lib/mpwrd/timezone-locale-pending "configured timezone clears the marker"
+	LOCALES=""
+	TZDATA=""
+	settle_timezone_locale_pending
+	assert_file /var/lib/mpwrd/timezone-locale-pending "defaults re-create the marker"
+	sandbox_result
+')
+report "pending marker settles by what was configured" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+
+out=$(sandbox_run '
+	mark_timezone_locale_pending
+	PRESET_TIMEZONE=Etc/UTC
+	set_timezone_and_locales < /dev/null > /dev/null 2>&1
+	assert_eq 0 "$?" "timezone-only preset succeeds"
+	assert_no_file /var/lib/mpwrd/timezone-locale-pending "marker cleared after timezone-only setup"
+	grep -q "timedatectl set-timezone Etc/UTC" "$SHIMLOG"
+	assert_eq 0 "$?" "timezone applied"
+	grep -q "LANG=C.UTF-8" /etc/default/locale
+	assert_eq 0 "$?" "default locale untouched"
+	assert_eq "0" "$(grep -c "locale-gen" "$SHIMLOG")" "no locale generation requested"
+	sandbox_result
+')
+report "timezone-only preset clears marker without touching locale" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
 # --- YAML serialization -----------------------------------------------------
 out=$(sandbox_run '

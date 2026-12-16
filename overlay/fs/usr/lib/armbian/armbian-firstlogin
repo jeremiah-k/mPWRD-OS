@@ -37,6 +37,19 @@ clear_timezone_locale_pending() {
 	rm -f "${TIMEZONE_LOCALE_PENDING}"
 }
 
+settle_timezone_locale_pending() {
+	# Record the MOTD pending state according to what this run actually
+	# configured: the marker is cleared only when a timezone or a locale
+	# was set up, and kept (or created) when the machine keeps the defaults
+	# -- e.g. when the operator picks "Skip generating locales" and no
+	# timezone is known.
+	if [[ -n "${LOCALES:-}" || -n "${TZDATA:-}" ]]; then
+		clear_timezone_locale_pending
+	else
+		mark_timezone_locale_pending
+	fi
+}
+
 check_abort() {
 
 	# An interrupt is not an opt-out: the pending marker stays in place and
@@ -848,9 +861,9 @@ set_timezone_and_locales() {
 
 	fi
 
-	# Timezone or locale was configured here: the MOTD pending warning no
-	# longer applies to this machine.
-	clear_timezone_locale_pending
+	# Settle the MOTD pending state based on what was actually configured
+	# above.
+	settle_timezone_locale_pending
 }
 
 add_profile_sync_settings() {
