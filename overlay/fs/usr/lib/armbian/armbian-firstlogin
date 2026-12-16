@@ -39,20 +39,28 @@ check_abort() {
 trap check_abort INT
 
 mask2cidr() {
-	nbits=0
-	IFS=.
-	for dec in $1 ; do
+	# Print the CIDR prefix for a dotted netmask. Diagnostics go to stderr
+	# and a bad mask fails with nonzero status so callers stop before a
+	# broken address reaches a Netplan file.
+	local nbits=0 dec
+	local -a octets=()
+	if ! IFS=. read -r -a octets <<< "${1:-}" || [[ ${#octets[@]} -ne 4 ]]; then
+		echo "Error: '${1:-}' is not a dotted netmask" >&2
+		return 1
+	fi
+	for dec in "${octets[@]}"; do
 		case $dec in
-			255) let nbits+=8;;
-			254) let nbits+=7;;
-			252) let nbits+=6;;
-			248) let nbits+=5;;
-			240) let nbits+=4;;
-			224) let nbits+=3;;
-			192) let nbits+=2;;
-			128) let nbits+=1;;
-			0);;
-			*) echo "Error: $dec is not recognised"; exit 1
+			255) nbits=$((nbits + 8)) ;;
+			254) nbits=$((nbits + 7)) ;;
+			252) nbits=$((nbits + 6)) ;;
+			248) nbits=$((nbits + 5)) ;;
+			240) nbits=$((nbits + 4)) ;;
+			224) nbits=$((nbits + 3)) ;;
+			192) nbits=$((nbits + 2)) ;;
+			128) nbits=$((nbits + 1)) ;;
+			0) ;;
+			*) echo "Error: '$dec' in '${1}' is not recognised" >&2
+				return 1
 		esac
 	done
 	echo "$nbits"
@@ -104,7 +112,14 @@ do_firstrun_automated_network_configuration()
 
 		# Obtain backward configuration compatibility
 		PRESET_NET_STATIC_DNS=${PRESET_NET_STATIC_DNS// /,}
-		PRESET_NET_STATIC_MASK=$(mask2cidr $PRESET_NET_STATIC_MASK)
+		if [[ "${PRESET_NET_USE_STATIC}" == 1 ]]; then
+			local cidr
+			if ! cidr=$(mask2cidr "${PRESET_NET_STATIC_MASK:-}"); then
+				echo "Error: preset netmask '${PRESET_NET_STATIC_MASK:-}' is invalid; keeping the previous network configuration." >&2
+				return 1
+			fi
+			PRESET_NET_STATIC_MASK=$cidr
+		fi
 
 		#-----------------------------------------------------------------------------
 		# Set Network
