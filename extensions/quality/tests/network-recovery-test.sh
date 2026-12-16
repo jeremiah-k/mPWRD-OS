@@ -10,9 +10,9 @@
 # fail the scenario).
 #
 # The stub mirrors the real nmcli 1.46+ behavior the script relies on:
-# field queries answer from fixtures, an unknown profile yields empty output
-# with a zero exit status, and terse device status lists devices with their
-# short type names.
+# field queries answer from fixtures, an unknown profile yields empty
+# stdout with an error on stderr and exit status 10, and terse device
+# status lists devices with their short type names.
 #
 # Run: bash extensions/quality/tests/network-recovery-test.sh
 set -u
@@ -79,7 +79,8 @@ cat > "${BIN_DIR}/nmcli" <<'STUB'
 #   NM_DEVICES   device:type:GENERAL.STATE:GENERAL.AUTOCONNECT
 #   NM_PROFILES  id <TAB> connection.type <TAB> connection.interface-name <TAB> connection.autoconnect
 #   NM_ACTIONS   appended with every activation and any device-level command
-# Unknown profiles answer like real nmcli: empty stdout, zero exit status.
+# Missing profiles answer like real nmcli: error on stderr, exit status 10,
+# empty stdout.
 set -u
 : "${NM_DEVICES:?}" "${NM_PROFILES:?}" "${NM_ACTIONS:?}"
 
@@ -95,6 +96,16 @@ profile_field() {
 		"${NM_PROFILES}"
 }
 
+# Wrapper mirroring real nmcli for profile queries: a missing profile gets
+# the error on stderr and exit status 10; the runtime ignores the status and
+# reads the empty stdout as "no such profile".
+profile_query() {
+	local out
+	out="$(profile_field "${2}" "$1")" \
+		|| { printf 'Error: %s - no such connection profile.\n' "${2}" >&2; exit 10; }
+	printf '%s\n' "${out}"
+}
+
 unsupported() {
 	printf 'nmcli stub: unsupported command: %s\n' "$*" >&2
 	exit 1
@@ -108,10 +119,10 @@ case "${cmd}" in
 		case "${object}.${field}" in
 			device.GENERAL.STATE) device_field "${name}" 3 ;;
 			device.GENERAL.AUTOCONNECT) device_field "${name}" 4 ;;
-			connection.connection.uuid) profile_field "${name}" 5 ;;
-			connection.connection.autoconnect) profile_field "${name}" 4 ;;
-			connection.connection.type) profile_field "${name}" 2 ;;
-			connection.connection.interface-name) profile_field "${name}" 3 ;;
+			connection.connection.uuid) profile_query 5 "${name}" ;;
+			connection.connection.autoconnect) profile_query 4 "${name}" ;;
+			connection.connection.type) profile_query 2 "${name}" ;;
+			connection.connection.interface-name) profile_query 3 "${name}" ;;
 			*) unsupported "$@" ;;
 		esac
 		;;

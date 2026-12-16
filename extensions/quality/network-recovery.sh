@@ -81,8 +81,9 @@ device_state_num() {
 	esac
 }
 
-# connection.<field> of a profile; empty when the query fails (nmcli prints
-# its error to stderr and still exits 0, so emptiness is the signal).
+# connection.<field> of a profile. A missing profile answers with an error
+# on stderr, a nonzero exit status and empty stdout, so empty output is the
+# missing-profile signal; the exit status is ignored.
 profile_field() {
 	nmcli -g "$2" connection show "$1" 2>/dev/null
 }
