@@ -20,6 +20,23 @@
 . /etc/armbian-release
 . /usr/lib/armbian/armbian-common
 
+# Durable, root-owned state used across runs. Plain assignments on purpose:
+# nothing here may be overridden from the calling environment.
+MPWRD_STATE_DIR="/var/lib/mpwrd"
+TIMEZONE_LOCALE_PENDING="${MPWRD_STATE_DIR}/timezone-locale-pending"
+FIRSTLOGIN_USER_RECORD="${MPWRD_STATE_DIR}/firstlogin-user"
+
+mark_timezone_locale_pending() {
+	mkdir -p "${MPWRD_STATE_DIR}" || return 1
+	chown root:root "${MPWRD_STATE_DIR}" 2> /dev/null
+	chmod 0755 "${MPWRD_STATE_DIR}" 2> /dev/null
+	install -m 0644 /dev/null "${TIMEZONE_LOCALE_PENDING}" || return 1
+}
+
+clear_timezone_locale_pending() {
+	rm -f "${TIMEZONE_LOCALE_PENDING}"
+}
+
 check_abort() {
 
 	# An interrupt is not an opt-out: the pending marker stays in place and
@@ -640,16 +657,19 @@ set_timezone_and_locales() {
 	# UTF8 is not present everywhere so check again in case it returns empty value
 	[[ -z "$LOCALES" ]] && LOCALES=$(grep territory /usr/share/i18n/locales/* | grep _"$CCODE" | cut -d ":" -f 1 | cut -d "/" -f 6 |
 		xargs -I{} grep {} /usr/share/i18n/SUPPORTED | cut -d " " -f 1)
-	# Without a usable region no locale list can be built. Skip locale and
-	# timezone setup entirely: the rewrites below would empty the default
-	# locale, uncomment every entry in locale.gen, and leave locale-gen
-	# compiling the whole supported set on low-memory boards.
-	if [[ -z "${LOCALES}" || -z "${CCODE:-}" ]]; then
+	# Without a usable region, preset, or detected timezone nothing can be
+	# configured. Skip the setup entirely: the rewrites below would empty
+	# the default locale, uncomment every entry in locale.gen, and leave
+	# locale-gen compiling the whole supported set on low-memory boards.
+	# Record the pending state so the MOTD warns only about machines that
+	# really kept the defaults.
+	if [[ -z "${LOCALES:-}" && -z "${TZDATA:-}" ]]; then
 		echo ""
 		echo "Timezone and locale setup skipped because no usable region was detected."
 		echo "Configure them later with 'armbian-config' (Personal -> Timezone/Locale), or:"
 		echo "    timedatectl set-timezone <Area/Location>"
 		echo "    locale-gen <locale>; update-locale LANG=<locale>"
+		mark_timezone_locale_pending
 		return 0
 	fi
 
@@ -726,6 +746,10 @@ set_timezone_and_locales() {
 		done
 
 	fi
+
+	# Timezone or locale was configured here: the MOTD pending warning no
+	# longer applies to this machine.
+	clear_timezone_locale_pending
 }
 
 add_profile_sync_settings() {
