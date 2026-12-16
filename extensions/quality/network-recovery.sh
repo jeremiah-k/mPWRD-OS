@@ -1,25 +1,61 @@
 #
-# Re-activate NetworkManager-managed connections that failed to come up at
-# boot or after a link drop. Runs as a periodic systemd timer and uses only
-# the profiles already known to NetworkManager; interfaces and profiles are
-# discovered dynamically, so it works unchanged on every supported board.
-# Devices holding an active connection (provisioning hotspots, AP mode) are
-# never touched.
+# Opt-in recovery for NetworkManager connections that failed to come up at
+# boot or after a link drop. Installs a periodic timer whose oneshot service
+# stays inert until the running device opts in through a root-owned config
+# file (/etc/mpwrd-net-recovery.conf) listing the NetworkManager profiles
+# that may be re-activated. Only those profiles are activated, and only on
+# devices NetworkManager reports as disconnected with autoconnect enabled:
+# intentional disconnection (nmcli device disconnect), autoconnect-disabled
+# profiles and active, connecting or provisioning devices are left alone.
+# Focused tests: extensions/quality/tests/network-recovery-test.sh
 #
 function pre_install_distribution_specific__network_recovery() {
-	display_alert "Extension: ${EXTENSION}" "Install network recovery service and timer" "info"
+	display_alert "Extension: ${EXTENSION}" "Install opt-in network recovery service and timer" "info"
 
 	local script_path="${SDCARD}/usr/local/sbin/mpwrd-net-recovery"
 	local service_path="${SDCARD}/etc/systemd/system/mpwrd-net-recovery.service"
 	local timer_path="${SDCARD}/etc/systemd/system/mpwrd-net-recovery.timer"
 
-	cat > "${script_path}" <<'EOF'
+	cat > "${script_path}" <<'MPWRD_NET_RECOVERY_SCRIPT'
 #!/usr/bin/env bash
-# Re-activate NetworkManager connections that failed to come up at boot or
-# after a link drop. Only devices sitting in the disconnected state with a
-# usable link are activated; anything with an active connection (hotspots,
-# provisioning, AP mode) is left alone.
+# mpwrd-net-recovery: opt-in re-activation of NetworkManager profiles.
+#
+# This service is inert until the device opts in. Create a root-owned config
+# file listing the NetworkManager profiles that may be re-activated, one
+# connection UUID (preferred) or profile name per line; blank lines and
+# lines starting with '#' are ignored:
+#
+#   # /etc/mpwrd-net-recovery.conf
+#   61b6c350-e9aa-4fc5-8f03-75fd27c10bf4
+#   home-wifi
+#
+# The config must be owned by root and must not be group- or world-writable,
+# or it is refused. The periodic timer ships enabled, so creating the file
+# is the whole opt-in; removing the file (or disabling
+# mpwrd-net-recovery.timer) opts out again.
+#
+# Recovery rules:
+# - Only the listed profiles are activated, always with `nmcli connection
+#   up`, never `nmcli device connect`, so unlisted profiles such as
+#   provisioning hotspots cannot be picked implicitly.
+# - Profiles with connection.autoconnect=no are skipped.
+# - Devices whose NetworkManager autoconnect flag is off are skipped;
+#   `nmcli device disconnect` clears that flag, so an intentional
+#   disconnection survives every timer tick.
+# - Only devices in NetworkManager's disconnected state (30) are touched;
+#   anything active, connecting, provisioning, failed or unmanaged is left
+#   alone, and NetworkManager itself reports wired devices without a link
+#   as unavailable (20), so a carrier check is not needed.
+# - Parsing is locale-independent: LC_ALL=C is forced and the device state
+#   is compared by its numeric prefix only.
+#
+# MPWRD_NET_RECOVERY_CONFIG overrides the config path (used by the focused
+# tests in extensions/quality/tests/).
 set -u
+export LC_ALL=C
+
+CONFIG_FILE="${MPWRD_NET_RECOVERY_CONFIG:-/etc/mpwrd-net-recovery.conf}"
+DEVICE_STATE_DISCONNECTED=30
 
 log() {
 	if command -v logger >/dev/null 2>&1; then
@@ -27,73 +63,126 @@ log() {
 	fi
 }
 
-# Return 0 when the device is in the disconnected state and safe to activate.
-is_disconnected() {
-	local dev="$1" state
-	state="$(nmcli -g GENERAL.STATE device show "$dev" 2>/dev/null)" || return 1
-	[ "${state}" = "30 (disconnected)" ]
+# General.<field> of a device; empty when the query fails.
+device_field() {
+	nmcli -g "$2" device show "$1" 2>/dev/null
 }
 
-recover_ethernet() {
-	local dev="$1"
-	local carrier
-
-	# Do nothing without a cable and link partner.
-	carrier="$(cat "/sys/class/net/${dev}/carrier" 2>/dev/null)" || return 0
-	[ "${carrier}" = "1" ] || return 0
-	is_disconnected "${dev}" || return 0
-
-	log "${dev} has carrier but is disconnected; activating"
-	nmcli --wait 30 device connect "${dev}" >/dev/null 2>&1 \
-		|| log "activation failed on ${dev}"
+# Numeric prefix of a device's GENERAL.STATE ("30 (disconnected)" -> 30);
+# 0 on query failure or a non-numeric answer, which never matches the one
+# state recovery is allowed to act on.
+device_state_num() {
+	local raw num
+	raw="$(device_field "$1" GENERAL.STATE)" || { printf '0\n'; return 0; }
+	num="${raw%%[ (]*}"
+	case "${num}" in
+		'' | *[!0-9]*) printf '0\n' ;;
+		*) printf '%s\n' "${num}" ;;
+	esac
 }
 
-recover_wifi() {
-	local dev="$1" conn
+# connection.<field> of a profile; empty when the query fails (nmcli prints
+# its error to stderr and still exits 0, so emptiness is the signal).
+profile_field() {
+	nmcli -g "$2" connection show "$1" 2>/dev/null
+}
 
-	is_disconnected "${dev}" || return 0
-	# An existing connection entry means a hotspot or provisioning session is
-	# active on this device; leave it alone.
-	conn="$(nmcli -g GENERAL.CONNECTION device show "$dev" 2>/dev/null)" || return 0
-	[ -n "${conn}" ] && return 0
+# One eligible profile id per line. A missing config opts the device out
+# silently; an untrusted one is reported and ignored.
+eligible_profiles() {
+	local f="${CONFIG_FILE}" line owner perms
+	[[ -f "${f}" ]] || return 0
+	owner="$(stat -c '%u' "${f}" 2>/dev/null)" || owner=""
+	perms="$(stat -c '%a' "${f}" 2>/dev/null)" || perms=""
+	if [[ -L "${f}" || ! -r "${f}" || "${owner}" != "0" || -z "${perms}" ]] \
+		|| (( (8#${perms} & 8#022) != 0 )); then
+		log "refusing config ${f}: must be a plain, readable, root-owned file that is not group- or world-writable"
+		return 0
+	fi
+	while IFS= read -r line || [[ -n "${line}" ]]; do
+		line="${line%$'\r'}"
+		line="${line#"${line%%[![:space:]]*}"}"
+		line="${line%"${line##*[![:space:]]}"}"
+		[[ -z "${line}" || "${line}" == "#"* ]] && continue
+		printf '%s\n' "${line}"
+	done < "${f}"
+}
 
-	log "${dev} is disconnected; attempting rejoin with existing profiles"
-	nmcli --wait 30 device connect "${dev}" >/dev/null 2>&1 \
-		|| log "rejoin failed on ${dev}"
+# Activate one eligible profile on the first matching disconnected device.
+recover_profile() {
+	local entry="$1" profile_uuid auto ptype dtype bound dev type state devauto
+
+	profile_uuid="$(profile_field "${entry}" connection.uuid)"
+	if [[ -z "${profile_uuid}" ]]; then
+		log "${entry}: no such NetworkManager profile; check ${CONFIG_FILE}"
+		return 0
+	fi
+
+	auto="$(profile_field "${entry}" connection.autoconnect)"
+	[[ "${auto}" == "no" ]] && return 0
+
+	ptype="$(profile_field "${entry}" connection.type)"
+	case "${ptype}" in
+		802-3-ethernet) dtype="ethernet" ;;
+		802-11-wireless) dtype="wifi" ;;
+		*)
+			log "${entry}: profile type '${ptype}' is not eligible for recovery"
+			return 0
+			;;
+	esac
+
+	bound="$(profile_field "${entry}" connection.interface-name)"
+
+	while IFS=: read -r dev type; do
+		[[ -n "${dev}" && "${type}" == "${dtype}" ]] || continue
+		[[ -z "${bound}" || "${dev}" == "${bound}" ]] || continue
+		state="$(device_state_num "${dev}")"
+		[[ "${state}" == "${DEVICE_STATE_DISCONNECTED}" ]] || continue
+		devauto="$(device_field "${dev}" GENERAL.AUTOCONNECT)"
+		[[ "${devauto}" == "no" ]] && continue
+		log "${dev}: disconnected; activating eligible profile ${entry}"
+		if nmcli connection up "${entry}" ifname "${dev}" >/dev/null 2>&1; then
+			return 0
+		fi
+		log "activation failed for ${entry} on ${dev}"
+		return 0
+	done < <(nmcli -t -f DEVICE,TYPE device status 2>/dev/null)
 }
 
 main() {
 	command -v nmcli >/dev/null 2>&1 || exit 0
 
-	local dev type
-	while IFS=: read -r dev type _; do
-		[ -n "${dev}" ] || continue
-		case "${type}" in
-			ethernet) recover_ethernet "${dev}" ;;
-			wifi) recover_wifi "${dev}" ;;
-		esac
-	done < <(nmcli -t -f DEVICE,TYPE device status 2>/dev/null)
+	local entry
+	local -a entries=()
+	while IFS= read -r entry; do
+		[[ -n "${entry}" ]] && entries+=("${entry}")
+	done < <(eligible_profiles)
+	[[ "${#entries[@]}" -eq 0 ]] && exit 0
+
+	for entry in "${entries[@]}"; do
+		recover_profile "${entry}"
+	done
 }
 
 main
-EOF
+MPWRD_NET_RECOVERY_SCRIPT
 	chmod 0755 "${script_path}"
 
-	cat > "${service_path}" <<'EOF'
+	cat > "${service_path}" <<'MPWRD_NET_RECOVERY_SERVICE'
 [Unit]
-Description=Re-activate NetworkManager connections missed at boot
+Description=Activate eligible NetworkManager profiles left disconnected
 After=NetworkManager.service
 ConditionPathExists=/usr/local/sbin/mpwrd-net-recovery
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/sbin/mpwrd-net-recovery
-EOF
+MPWRD_NET_RECOVERY_SERVICE
 	chmod 0644 "${service_path}"
 
-	cat > "${timer_path}" <<'EOF'
+	cat > "${timer_path}" <<'MPWRD_NET_RECOVERY_TIMER'
 [Unit]
-Description=Periodic NetworkManager connection recovery
+Description=Periodic opt-in NetworkManager connection recovery
 
 [Timer]
 OnBootSec=90s
@@ -104,7 +193,7 @@ Unit=mpwrd-net-recovery.service
 
 [Install]
 WantedBy=timers.target
-EOF
+MPWRD_NET_RECOVERY_TIMER
 	chmod 0644 "${timer_path}"
 
 	display_alert "Enabling network recovery timer" "$BOARD" "info"
