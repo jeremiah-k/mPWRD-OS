@@ -310,39 +310,34 @@ set_shell() {
 
 	if [[ "${#optionsAudits[@]}" -gt 1 ]]; then
 		while :; do
-			while [[ ! "${reply}" =~ ^(1|2)$ ]]; do
+			if [ -z "$PRESET_USER_SHELL" ]; then
 				i=1
 				echo -e "\nChoose default system command shell:\n"
 				for o in "${optionsAudits[@]}"; do
 					echo "$i) $o"
-					((i++)) || true
+					i=$((i + 1))
 				done
-				if [ -z $PRESET_USER_SHELL ];then
-					read -r reply
-				else
-					reply=1
-					for index in "${!optionsAudits[@]}"; do
-						if [[ "${optionsAudits[$index]}" == "$PRESET_USER_SHELL" ]]; then
-							reply=$(($index + 1))
-							break
-						fi
-					done
+				read -r reply
+			else
+				reply=""
+				for index in "${!optionsAudits[@]}"; do
+					if [[ "${optionsAudits[$index]}" == "$PRESET_USER_SHELL" ]]; then
+						reply=$((index + 1))
+						break
+					fi
+				done
+				if [[ -z "${reply}" ]]; then
+					# A preset naming a shell that is not offered keeps the
+					# default instead of prompting an unattended install.
+					break
 				fi
-			done
-			case $reply in
-				"1" | "${optionsAudits[0]}")
-					USER_SHELL="${optionsAudits[0]}"
-					break
-					;;
-				"2" | "${optionsAudits[1]}")
-					USER_SHELL="${optionsAudits[1]}"
-					break
-					;;
-				*)
-					USER_SHELL="${optionsAudits[0]}"
-					break
-					;;
-			esac
+			fi
+			# Accept every displayed choice: validate the index against the
+			# list length instead of hard-coding 1 and 2.
+			if [[ "${reply}" =~ ^[0-9]+$ ]] && [[ "${reply}" -ge 1 && "${reply}" -le "${#optionsAudits[@]}" ]]; then
+				USER_SHELL="${optionsAudits[$((reply - 1))]}"
+				break
+			fi
 		done
 	# Display shell selection only if needs to be selected
 	echo -e "\nShell: \x1B[92m${USER_SHELL^^}\x1B[0m"
@@ -399,30 +394,47 @@ set_timezone_and_locales() {
 
 				# We could have multiple devices
 				if (( $(grep -c . <<<"$WIFI_DEVICE") > 1 )); then
+					local -a WIFI_DEVICE_LIST=()
+					readarray -t WIFI_DEVICE_LIST < <(printf '%s\n' ${WIFI_DEVICE} | sed 's/^[ \t]*//' | sed 's/"//g' | sed 's/ESSID://')
 					scanning=0
+					input=""
 					while [[ ${scanning} -lt 3 ]]; do
 						scanning=$(( scanning + 1 ))
 						echo -e "\nMultiple wireless adaptors detected. Choose primary:\n"
-						WIFI_DEVICES=($(printf '%s\n' "${WIFI_DEVICE[@]}" | sed 's/^[ \t]*//' | sed 's/"//g' | sed 's/ESSID://' | awk 'BEGIN{FS=OFS=","} {$NF=++count OFS $NF} 1'))
-						for str in ${WIFI_DEVICES[@]}; do echo $str | sed "s/,/ \t /g"; done
+						# Keep the displayed number separate from the device name:
+						# names with commas or digits survive untouched.
+						for index in "${!WIFI_DEVICE_LIST[@]}"; do
+							printf '%s\t%s\n' "$((index + 1))" "${WIFI_DEVICE_LIST[$index]}"
+						done
 						echo ""
 						read -r -p "Enter a number of wireles adaptor: " input
-						if [[ "$input" =~ ^[0-9]{,2}$ && -n "$input" ]] ; then break; fi
+						[[ -z "${input}" ]] && input=1
+						if [[ "${input}" =~ ^[0-9]+$ ]] && (( input >= 1 && input <= ${#WIFI_DEVICE_LIST[@]} )); then
+							break
+						fi
+						input=""
 					done
-					[[ -z $input ]] && input=1
-					WIFI_DEVICE=$(echo ${WIFI_DEVICES[$input-1]} | cut -d"," -f2)
+					# An out-of-range or exhausted selection keeps the first
+					# adapter; the menu number never becomes part of the name.
+					if [[ -n "${input}" ]]; then
+						WIFI_DEVICE="${WIFI_DEVICE_LIST[$((input - 1))]}"
+					else
+						WIFI_DEVICE="${WIFI_DEVICE_LIST[0]}"
+					fi
 				fi
+
 
 				# bring up wifi device (not done by networkd, only by NetworkManager)
 				ip link set ${WIFI_DEVICE} up
 				# get list of wireless networks
 				scanning=0
 				broken=1
+				local -a SSID_LIST=()
 				while [[ ${scanning} -lt 3 ]]; do
 					sleep 0.5
 					scanning=$(( scanning + 1 ))
-					readarray -t ARRAY < <(iw dev ${WIFI_DEVICE} scan 2> /dev/null | egrep 'SSID' | sed 's/^[ \t]*//' | sed 's/"//g' | sed 's/SSID: //' | sed '/^$/d' | sort | uniq | awk 'BEGIN{FS=OFS=","} {$NF=++count OFS $NF} 1')
-					if [[ ${#ARRAY[@]} -gt 0 ]]; then broken=0; break; fi
+					readarray -t SSID_LIST < <(iw dev ${WIFI_DEVICE} scan 2> /dev/null | grep -E 'SSID' | sed 's/^[ \t]*//' | sed 's/"//g' | sed 's/SSID: //' | sed '/^$/d' | sort | uniq)
+					if [[ ${#SSID_LIST[@]} -gt 0 ]]; then broken=0; break; fi
 				done
 				# wifi can also fail
 				if [[ ${broken} == 1 ]]; then
@@ -434,14 +446,19 @@ set_timezone_and_locales() {
 					while [[ ${scanning} -lt 3 ]]; do
 						scanning=$(( scanning + 1 ))
 						while [[ 1 ]] ; do
-							for str in "${ARRAY[@]}"; do echo $str | sed "s/,/ \t /"; done
+							for index in "${!SSID_LIST[@]}"; do
+								printf '%s\t%s\n' "$((index + 1))" "${SSID_LIST[$index]}"
+							done
 							echo ""
 							read -r -p "Enter a number of SSID: " input
-							if [[ "$input" =~ ^[0-9]{,2}$ ]] ; then break; fi
+							# Validate against the number of displayed networks so a
+							# stray number cannot select an empty entry; the SSID
+							# itself stays whole, commas included.
+							if [[ "${input}" =~ ^[0-9]+$ ]] && (( input >= 1 && input <= ${#SSID_LIST[@]} )); then break; fi
 						done
 						# get password
 						while [[ -n "${input}" ]] ; do
-							SSID=$(echo ${ARRAY[$input-1]} | cut -d"," -f2-)
+							SSID="${SSID_LIST[$((input - 1))]}"
 							echo ""
 							read -r -p "Enter a password for ${SSID}: " password
 							break
