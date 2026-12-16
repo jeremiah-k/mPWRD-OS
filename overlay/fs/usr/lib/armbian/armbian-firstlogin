@@ -753,8 +753,15 @@ set_timezone_and_locales() {
 			return 1
 		fi
 
-		# setting detected locales only for user (idempotent)
+		# setting detected locales only for user (idempotent); the account
+		# may exist from a resumed run and own entries in its home, so the
+		# staging file is created with a fresh unpredictable name (mktemp)
+		# and the rename never writes through a user-controlled symlink
 		for rcfile in /home/"$RealUserName"/.bashrc /home/"$RealUserName"/.xsessionrc; do
+			if [[ -L "$rcfile" ]]; then
+				echo -e "\n\e[0;31mError:\e[0m refusing to write through symlink $rcfile." >&2
+				return 1
+			fi
 			if [[ ! -e "$rcfile" ]]; then
 				# Create empty file with proper ownership before appending; leave
 				# ownership alone if the file already exists (user may have customized).
@@ -762,12 +769,18 @@ set_timezone_and_locales() {
 				chown -- "$RealUserName":"$RealUserName" "$rcfile"
 			fi
 			if ! grep -q "^export LC_ALL=$LOCALES" "$rcfile" 2>/dev/null; then
-				{
+				local rc_tmp
+				rc_tmp=$(mktemp "${rcfile}.tmp.XXXXXXXX") || return 1
+				if ! {
 					cat -- "$rcfile"
 					echo "export LC_ALL=$LOCALES"
 					echo "export LANG=$LOCALES"
 					echo "export LANGUAGE=$LOCALES"
-				} > "${rcfile}.tmp" && atomic_write "${rcfile}.tmp" "$rcfile" "" "$RealUserName:$RealUserName" || return 1
+				} > "${rc_tmp}"; then
+					rm -f -- "${rc_tmp}"
+					return 1
+				fi
+				atomic_write "${rc_tmp}" "$rcfile" "" "$RealUserName:$RealUserName" || return 1
 			fi
 		done
 
@@ -928,9 +941,12 @@ add_user() {
 				usermod -aG "${additionalgroup}" "${RealUserName}" 2> /dev/null
 			done
 
-			# fix for gksu in Xenial
+			# fix for gksu in Xenial; replace a planted symlink, never write
+			# through it
+			[[ -L "/home/$RealUserName/.Xauthority" ]] && rm -f -- "/home/$RealUserName/.Xauthority"
 			touch /home/"$RealUserName"/.Xauthority
 			chown "$RealUserName":"$RealUserName" /home/"$RealUserName"/.Xauthority
+
 			RealName="$(awk -F":" "/^${RealUserName}:/ {print \$5}" < /etc/passwd | cut -d',' -f1)"
 			[ -z "$RealName" ] && RealName="$RealUserName"
 			echo -e "\nDear \e[0;92m${RealName}\x1B[0m, your account \e[0;92m${RealUserName}\x1B[0m has been created and is sudo enabled."
@@ -951,6 +967,7 @@ add_user() {
 					rm -f "${_f}.tmp"
 					return 1
 				fi
+				[[ -L "/home/${RealUserName}/.activate_psd" ]] && rm -f -- "/home/${RealUserName}/.activate_psd"
 				touch /home/"${RealUserName}"/.activate_psd
 				chown "$RealUserName":"$RealUserName" /home/"${RealUserName}"/.activate_psd
 			fi
