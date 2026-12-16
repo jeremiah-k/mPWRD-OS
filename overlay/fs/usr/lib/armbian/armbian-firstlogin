@@ -728,16 +728,9 @@ set_timezone_and_locales() {
 	fi
 
 	if [[ -n "${LOCALES:-}" ]]; then
-		# change default locales (atomic write)
-		local _f="/etc/default/locale"
-		if sed "s/=.*/=$(echo ${LOCALES} | cut -d" " -f1)/g" "${_f}" > "${_f}.tmp"; then
-			atomic_write "${_f}.tmp" "${_f}" || return 1
-		else
-			rm -f "${_f}.tmp"
-			return 1
-		fi
-
-		# generate locales (atomic write for locale.gen)
+		# generate locales first (atomic write for locale.gen): only a
+		# successful generation may update the system default and the user
+		# startup files
 		local _f="/etc/locale.gen"
 		if sed 's/# '"${LOCALES}"'/'"${LOCALES}"'/' "${_f}" > "${_f}.tmp"; then
 			atomic_write "${_f}.tmp" "${_f}" || return 1
@@ -746,7 +739,19 @@ set_timezone_and_locales() {
 			return 1
 		fi
 		echo -e "Generating locales: \x1B[92m${LOCALES}\x1B[0m"
-		locale-gen "${LOCALES}" > /dev/null 2>&1
+		if ! locale-gen "${LOCALES}" > /dev/null 2>&1; then
+			echo -e "\n\e[0;31mError:\e[0m generating locale '${LOCALES}' failed; setup will resume on the next login." >&2
+			return 1
+		fi
+
+		# change default locales (atomic write)
+		_f="/etc/default/locale"
+		if sed "s/=.*/=$(echo ${LOCALES} | cut -d" " -f1)/g" "${_f}" > "${_f}.tmp"; then
+			atomic_write "${_f}.tmp" "${_f}" || return 1
+		else
+			rm -f "${_f}.tmp"
+			return 1
+		fi
 
 		# setting detected locales only for user (idempotent)
 		for rcfile in /home/"$RealUserName"/.bashrc /home/"$RealUserName"/.xsessionrc; do
