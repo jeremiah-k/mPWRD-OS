@@ -1306,18 +1306,27 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 		printf "\nYou selected \e[0;91mZSH\x1B[0m as your default shell. If you want to use it right away, please logout and login! \n\n"
 	fi
 
-	# re-enable passing locale environment via ssh (atomic write)
-	_f="/etc/ssh/sshd_config"
-	if sed -E '/^[[:blank:]]*#[[:blank:]]*AcceptEnv[[:blank:]]+LANG/ s/^[[:blank:]]*#[[:blank:]]*//' "${_f}" > "${_f}.tmp"; then
-		atomic_write "${_f}.tmp" "${_f}" || exit 1
+	# re-enable passing locale environment via ssh (atomic write), but only
+	# when an SSH server is actually present: an image without one must not
+	# stop first login here, before provisioning
+	if systemctl list-unit-files ssh.service 2> /dev/null | grep -q '^ssh\.service'; then
+		_f="/etc/ssh/sshd_config"
+		if [[ -f "${_f}" ]]; then
+			if sed -E '/^[[:blank:]]*#[[:blank:]]*AcceptEnv[[:blank:]]+LANG/ s/^[[:blank:]]*#[[:blank:]]*//' "${_f}" > "${_f}.tmp"; then
+				atomic_write "${_f}.tmp" "${_f}" || exit 1
+			else
+				rm -f "${_f}.tmp"
+				exit 1
+			fi
+		fi
+		# Restart ssh.service; on failure preserve /root/.not_logged_in_yet so
+		# firstlogin reruns for recovery. Unlike reload, restart succeeds on an
+		# inactive unit, so this does not loop on a fresh image.
+		systemctl restart ssh.service || exit 1
 	else
-		rm -f "${_f}.tmp"
-		exit 1
+		echo "SSH server not installed; skipping SSH configuration."
 	fi
-	# Restart ssh.service; on failure preserve /root/.not_logged_in_yet so
-	# firstlogin reruns for recovery. Unlike reload, restart succeeds on an
-	# inactive unit, so this does not loop on a fresh image.
-	systemctl restart ssh.service || exit 1
+
 
 	# rpardini: hacks per-dm, very much legacy stuff that works by a miracle
 	if [[ "${desktop_dm}" == "lightdm" ]] && [ -n "$RealName" ]; then
