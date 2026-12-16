@@ -1532,9 +1532,14 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 	fi
 fi
 
-# Run provisioning script if exists
-if [[ -f /root/provisioning.sh ]]; then
-	. /root/provisioning.sh
+# Run provisioning script only as part of first login: a completed system
+# (no pending marker) must not re-run the hook on later logins, because a
+# hook with non-idempotent changes would repeat them.
+if [[ "${firstlogin_active}" == 1 && -f /root/provisioning.sh ]]; then
+	if ! . /root/provisioning.sh; then
+		echo -e "\n\e[0;31mError:\e[0m /root/provisioning.sh failed; first login will resume on the next login." >&2
+		exit 1
+	fi
 fi
 
 # All configuration complete - safe to remove firstlogin marker now
@@ -1543,4 +1548,7 @@ fi
 if tty -s; then
 	rm -f /root/.not_logged_in_yet
 	sync -f /root 2>/dev/null || sync
+	# Completing setup logs out of a console session that started a display
+	# manager; provisioning and the marker removal are already durable.
+	[[ "${request_console_logout}" == 1 ]] && exit 0
 fi
