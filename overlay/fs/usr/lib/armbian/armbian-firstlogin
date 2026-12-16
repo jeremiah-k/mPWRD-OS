@@ -140,6 +140,60 @@ replace_netplan_file() {
 	return 0
 }
 
+fetch_authorized_keys() {
+	# Download an authorized_keys file over an authenticated transport with
+	# bounded connect, transfer and total retry time; validate the body as
+	# SSH public keys; install atomically with the requested ownership.
+	# Returns 1 without touching the destination on any failure.
+	local url=${1-} dest=${2-} owner=${3-} tmp
+	case "${url}" in
+		https://*) ;;
+		*) echo "Error: SSH key URL '${url}' must use https://" >&2
+			return 1 ;;
+	esac
+	tmp=$(mktemp "${dest}.tmp.XXXXXXXX") || return 1
+	if ! curl --fail --silent --show-error --location --retry 2 --retry-max-time 60 \
+		--connect-timeout 3 --max-time 30 "${url}" > "${tmp}"; then
+		rm -f -- "${tmp}"
+		return 1
+	fi
+	sed -i $'s/\r$//' "${tmp}"
+	if ! grep -Eq '(^|[[:space:]])(ssh-(rsa|dss|ed25519)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp(256|384))@openssh\.com)([[:space:]]|$)' "${tmp}"; then
+		echo "Error: download from '${url}' does not look like SSH public keys" >&2
+		rm -f -- "${tmp}"
+		return 1
+	fi
+	atomic_write "${tmp}" "${dest}" 600 "${owner}" || { rm -f -- "${tmp}"; return 1; }
+	return 0
+}
+
+fetch_preset_configuration() {
+	# Replace /root/.not_logged_in_yet with a remote preset. The transport
+	# must be authenticated (https), the download bounded, and the body
+	# line-ending-normalized and syntax-checked before it is installed or
+	# sourced as root.
+	local url=${1-} tmp
+	case "${url}" in
+		https://*) ;;
+		*) echo "Error: PRESET_CONFIGURATION '${url}' must use https://" >&2
+			return 1 ;;
+	esac
+	tmp=$(mktemp "/root/.not_logged_in_yet.tmp.XXXXXXXX") || return 1
+	if ! curl --fail --silent --show-error --location --retry 2 --retry-max-time 60 \
+		--connect-timeout 3 --max-time 30 "${url}" > "${tmp}"; then
+		rm -f -- "${tmp}"
+		return 1
+	fi
+	sed -i $'s/\r$//' "${tmp}"
+	if [[ ! -s "${tmp}" ]] || ! bash -n "${tmp}"; then
+		rm -f -- "${tmp}"
+		return 1
+	fi
+	atomic_write "${tmp}" "/root/.not_logged_in_yet" 600 || { rm -f -- "${tmp}"; return 1; }
+	return 0
+}
+
+
 createYAML() {
 	# Assemble the Netplan document with real line breaks and quoted
 	# scalars; preset values are never passed through escape expansion.
@@ -963,15 +1017,14 @@ add_user() {
 			# download and add SSH key if defined
 			if [[ -n "${PRESET_USER_KEY}" ]]; then
 				local _f="/home/$RealUserName/.ssh/authorized_keys"
+				if [[ -L "/home/$RealUserName/.ssh" ]]; then
+					echo -e "\n\e[0;31mError:\e[0m refusing to use symlink /home/$RealUserName/.ssh." >&2
+					return 1
+				fi
 				mkdir -p /home/"$RealUserName"/.ssh/ || return 1
 				chown "$RealUserName:$RealUserName" /home/"$RealUserName"/.ssh/ || return 1
 				chmod 700 /home/"$RealUserName"/.ssh/ || return 1
-				if curl --retry 5 --connect-timeout 3 "${PRESET_USER_KEY}" > "${_f}.tmp" 2> /dev/null; then
-					atomic_write "${_f}.tmp" "${_f}" 600 "$RealUserName:$RealUserName" || return 1
-				else
-					rm -f "${_f}.tmp"
-					return 1
-				fi
+				fetch_authorized_keys "${PRESET_USER_KEY}" "${_f}" "$RealUserName:$RealUserName" || return 1
 			fi
 
 			# first_input is guaranteed non-empty here; empty entries are
@@ -1068,23 +1121,31 @@ set_user_icon() {
 }
 
 
+firstlogin_active=0
 if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 
+	# Normalize line endings and syntax-check before anything sources the
+	# file: a CRLF preset would otherwise smuggle a carriage return into
+	# the preset URL read below.
+	sed -i $'s/\r$//' /root/.not_logged_in_yet
+	if ! bash -n /root/.not_logged_in_yet; then
+		echo -e "\n\e[0;31mError:\e[0m /root/.not_logged_in_yet is not valid shell syntax. Fix or remove it." >&2
+		exit 1
+	fi
+
 	. /root/.not_logged_in_yet
+	firstlogin_active=1
 
 	# override configuration from URL
 	if [[ -n "${PRESET_CONFIGURATION}" ]]; then
-		_f="/root/.not_logged_in_yet"
-		if curl --retry 5 --connect-timeout 3 "${PRESET_CONFIGURATION}" > "${_f}.tmp" 2> /dev/null && bash -n "${_f}.tmp"; then
-			atomic_write "${_f}.tmp" "${_f}" 600 || exit 1
-			. "${_f}"
-		else
-			rm -f "${_f}.tmp"
+		if ! fetch_preset_configuration "${PRESET_CONFIGURATION}"; then
 			exit 1
 		fi
+		. /root/.not_logged_in_yet
 	fi
 
 	do_firstrun_automated_network_configuration || exit 1
+
 
 	# disable autologin (remove both generic and tty-specific paths)
 	rm -f /etc/systemd/system/getty@.service.d/override.conf
@@ -1199,15 +1260,10 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 			# download SSH key if defined
 			if [[ -n "${PRESET_ROOT_KEY}" ]]; then
 				mkdir -p /root/.ssh/
-				_f="/root/.ssh/authorized_keys"
-				if curl --retry 5 --connect-timeout 3 "${PRESET_ROOT_KEY}" > "${_f}.tmp" 2> /dev/null; then
-					atomic_write "${_f}.tmp" "${_f}" 600 || exit 1
-				else
-					rm -f "${_f}.tmp"
-					exit 1
-				fi
+				fetch_authorized_keys "${PRESET_ROOT_KEY}" "/root/.ssh/authorized_keys" "root:root" || exit 1
 			fi
 		fi
+
 
 		# Get current session identifiers
 		current_tty=$(tty | sed 's:/dev/::')  # e.g., "tty1"
