@@ -60,9 +60,9 @@ set -u
 printf '%s\n' "$*" >> "${MPWRD_TEST_MESSAGES:?}"
 STUB
 
-# Test double for stat: the test user cannot create root-owned files, so the
-# ownership answer comes from MPWRD_TEST_STAT_UID when set; mode bits and
-# everything else come from the real /usr/bin/stat.
+# Test double for stat: when MPWRD_TEST_STAT_UID is set it pins the ownership
+# answer, keeping every scenario deterministic regardless of the invoking
+# user; mode bits and everything else come from the real /usr/bin/stat.
 cat > "${BIN_DIR}/stat" <<'STUB'
 #!/usr/bin/env bash
 set -u
@@ -246,7 +246,10 @@ run_recovery "0"
 expect_no_actions "group-writable config"
 expect_message "refusing config" "group-writable config"
 chmod 0600 "${CONFIG_FILE}"
-run_recovery ""
+# The stub pins the reported owner to a non-root uid, so this sub-scenario
+# also holds when the suite is invoked as root, where the file would
+# genuinely be root-owned and pass the trust check.
+run_recovery "1000"
 expect_no_actions "non-root-owned config"
 expect_message "refusing config" "non-root-owned config"
 pass "untrusted config refused"
