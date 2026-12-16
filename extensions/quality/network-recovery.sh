@@ -189,7 +189,6 @@ Description=Periodic opt-in NetworkManager connection recovery
 OnBootSec=90s
 OnUnitActiveSec=2min
 AccuracySec=15s
-Persistent=true
 Unit=mpwrd-net-recovery.service
 
 [Install]
