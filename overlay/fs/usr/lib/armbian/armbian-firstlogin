@@ -1395,54 +1395,29 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 			user-session=xfce
 		EOF
 
-		# select gnome session (has to be first or it breaks budgie/cinnamon desktop autologin and user-session)
+		# Resolve the session once, in the existing precedence order (gnome
+		# first: it has to win over budgie/cinnamon), then apply it to both
+		# files so a future desktop addition cannot change only one of them.
 		# @TODO: remove this, gnome should use gdm3, not lightdm
-		[[ -x $(command -v gnome-session) ]] && sed -i "s/user-session.*/user-session=ubuntu/" /etc/lightdm/lightdm.conf.d/11-armbian.conf
-		[[ -x $(command -v gnome-session) ]] && sed -i "s/user-session.*/user-session=ubuntu/" /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf
+		lightdm_session=""
+		[[ -x $(command -v gnome-session) ]] && lightdm_session="ubuntu"
+		[[ -x $(command -v awesome) ]] && lightdm_session="awesome"
+		[[ -x $(command -v budgie-desktop) ]] && lightdm_session="budgie-desktop"
+		[[ -x $(command -v cinnamon) ]] && lightdm_session="cinnamon"
+		[[ -x $(command -v deepin-wm) ]] && lightdm_session="deepin"
+		[[ -x $(command -v icewm-session) ]] && lightdm_session="icewm-session"
+		[[ -x $(command -v i3) ]] && lightdm_session="i3"
+		[[ -x $(command -v startlxde) ]] && lightdm_session="LXDE"
+		[[ -x $(command -v startlxqt) ]] && lightdm_session="lxqt"
+		[[ -x $(command -v mate-wm) ]] && lightdm_session="mate"
+		[[ -x $(command -v sway) ]] && lightdm_session="sway"
+		[[ -x $(command -v xmonad) ]] && lightdm_session="xmonad"
+		if [[ -n "${lightdm_session}" ]]; then
+			sed -i "s/user-session.*/user-session=${lightdm_session}/" \
+				/etc/lightdm/lightdm.conf.d/11-armbian.conf \
+				/etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf
+		fi
 
-		# select awesome session
-		[[ -x $(command -v awesome) ]] && sed -i "s/user-session.*/user-session=awesome/" /etc/lightdm/lightdm.conf.d/11-armbian.conf
-		[[ -x $(command -v awesome) ]] && sed -i "s/user-session.*/user-session=awesome/" /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf
-
-		# select budgie session
-		[[ -x $(command -v budgie-desktop) ]] && sed -i "s/user-session.*/user-session=budgie-desktop/" /etc/lightdm/lightdm.conf.d/11-armbian.conf
-		[[ -x $(command -v budgie-desktop) ]] && sed -i "s/user-session.*/user-session=budgie-desktop/" /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf
-
-		# select cinnamon session
-		[[ -x $(command -v cinnamon) ]] && sed -i "s/user-session.*/user-session=cinnamon/" /etc/lightdm/lightdm.conf.d/11-armbian.conf
-		[[ -x $(command -v cinnamon) ]] && sed -i "s/user-session.*/user-session=cinnamon/" /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf
-
-		# select deepin session
-		[[ -x $(command -v deepin-wm) ]] && sed -i "s/user-session.*/user-session=deepin/" /etc/lightdm/lightdm.conf.d/11-armbian.conf
-		[[ -x $(command -v deepin-wm) ]] && sed -i "s/user-session.*/user-session=deepin/" /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf
-
-		# select ice-wm session
-		[[ -x $(command -v icewm-session) ]] && sed -i "s/user-session.*/user-session=icewm-session/" /etc/lightdm/lightdm.conf.d/11-armbian.conf
-		[[ -x $(command -v icewm-session) ]] && sed -i "s/user-session.*/user-session=icewm-session/" /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf
-
-		# select i3 session
-		[[ -x $(command -v i3) ]] && sed -i "s/user-session.*/user-session=i3/" /etc/lightdm/lightdm.conf.d/11-armbian.conf
-		[[ -x $(command -v i3) ]] && sed -i "s/user-session.*/user-session=i3/" /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf
-
-		# select lxde session
-		[[ -x $(command -v startlxde) ]] && sed -i "s/user-session.*/user-session=LXDE/" /etc/lightdm/lightdm.conf.d/11-armbian.conf
-		[[ -x $(command -v startlxde) ]] && sed -i "s/user-session.*/user-session=LXDE/" /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf
-
-		# select lxqt session
-		[[ -x $(command -v startlxqt) ]] && sed -i "s/user-session.*/user-session=lxqt/" /etc/lightdm/lightdm.conf.d/11-armbian.conf
-		[[ -x $(command -v startlxqt) ]] && sed -i "s/user-session.*/user-session=lxqt/" /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf
-
-		# select mate session
-		[[ -x $(command -v mate-wm) ]] && sed -i "s/user-session.*/user-session=mate/" /etc/lightdm/lightdm.conf.d/11-armbian.conf
-		[[ -x $(command -v mate-wm) ]] && sed -i "s/user-session.*/user-session=mate/" /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf
-
-		# select sway wayland session
-		[[ -x $(command -v sway) ]] && sed -i "s/user-session.*/user-session=sway/" /etc/lightdm/lightdm.conf.d/11-armbian.conf
-		[[ -x $(command -v sway) ]] && sed -i "s/user-session.*/user-session=sway/" /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf
-
-		# select xmonad session
-		[[ -x $(command -v xmonad) ]] && sed -i "s/user-session.*/user-session=xmonad/" /etc/lightdm/lightdm.conf.d/11-armbian.conf
-		[[ -x $(command -v xmonad) ]] && sed -i "s/user-session.*/user-session=xmonad/" /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf
 
 		ln -sf /lib/systemd/system/lightdm.service /etc/systemd/system/display-manager.service
 
