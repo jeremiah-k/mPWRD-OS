@@ -66,29 +66,89 @@ mask2cidr() {
 	echo "$nbits"
 }
 
+yaml_quote() {
+	# Serialize a preset string as a double-quoted YAML scalar: backslashes
+	# first, then double quotes. Netplan reads the bytes back exactly as the
+	# preset supplied them, including commas, spaces and backslashes.
+	local s=${1-}
+	s=${s//\\/\\\\}
+	s=${s//\"/\\\"}
+	printf '"%s"' "$s"
+}
+
+replace_netplan_file() {
+	# Replace a Netplan file atomically. The staged copy is created 0600 so
+	# Wi-Fi secrets are never world-readable, `netplan apply` must succeed
+	# (--timeout is a `netplan try` option, not an `apply` option), and a
+	# failed apply restores the previous file -- including the default DHCP
+	# configuration that the Ethernet preset replaces -- before returning.
+	local target=${1-} content=${2-} legacy_remove=${3-} backup="" legacy_backup="" tmp
+	if [[ -f "${target}" ]]; then
+		backup="${target}.firstlogin-backup.$$"
+		cp -p -- "${target}" "${backup}" || return 1
+	fi
+	if [[ -n "${legacy_remove}" && -f "${legacy_remove}" ]]; then
+		legacy_backup="${legacy_remove}.firstlogin-backup.$$"
+		cp -p -- "${legacy_remove}" "${legacy_backup}" \
+			|| { [[ -n "${backup}" ]] && rm -f -- "${backup}"; return 1; }
+		rm -f -- "${legacy_remove}"
+	fi
+	tmp=$(mktemp "${target}.tmp.XXXXXXXX") || { [[ -n "${backup}" ]] && rm -f -- "${backup}"; return 1; }
+	if ! printf '%s\n' "${content}" > "${tmp}"; then
+		rm -f -- "${tmp}"
+		[[ -n "${backup}" ]] && rm -f -- "${backup}"
+		return 1
+	fi
+	if ! atomic_write "${tmp}" "${target}" 600; then
+		rm -f -- "${tmp}"
+		[[ -n "${backup}" ]] && rm -f -- "${backup}"
+		return 1
+	fi
+	if ! netplan apply; then
+		echo "Error: netplan apply failed; restoring the previous network configuration." >&2
+		if [[ -n "${backup}" ]]; then
+			atomic_write "${backup}" "${target}" 600 || rm -f -- "${target}"
+		else
+			rm -f -- "${target}"
+		fi
+		# Restore the removed default configuration file as well.
+		if [[ -n "${legacy_backup}" ]]; then
+			atomic_write "${legacy_backup}" "${legacy_remove}" 600 \
+				|| echo "Error: restoring ${legacy_remove} failed; check /etc/netplan by hand." >&2
+		fi
+		netplan apply || echo "Error: restoring the previous configuration failed too; check /etc/netplan by hand." >&2
+		return 1
+	fi
+	[[ -n "${backup}" ]] && rm -f -- "${backup}"
+	return 0
+}
+
 createYAML() {
-   local YAML="network:\n"
-    YAML+="  $DEVTYPE:\n"
-    YAML+="    $DEVICE_NAME:\n"
+	# Assemble the Netplan document with real line breaks and quoted
+	# scalars; preset values are never passed through escape expansion.
+	local yaml=""
+	printf -v yaml '%s\n' "network:"
+	printf -v yaml '%s  %s:\n' "$yaml" "$DEVTYPE"
+	printf -v yaml '%s    %s:\n' "$yaml" "$DEVICE_NAME"
 	if [[ "${PRESET_NET_USE_STATIC}" == 1 ]]; then
-		YAML+="      addresses:\n"
-		YAML+="        - $PRESET_NET_STATIC_IP/$PRESET_NET_STATIC_MASK\n"
-		if [[ -n "${PRESET_NET_STATIC_GATEWAY}" ]]; then   YAML+="      routes:\n";fi
-		if [[ -n "${PRESET_NET_STATIC_GATEWAY}" ]]; then   YAML+="        - to: default\n";fi
-		if [[ -n "${PRESET_NET_STATIC_GATEWAY}" ]]; then   YAML+="          via: ${PRESET_NET_STATIC_GATEWAY}\n";fi
-		if [[ -n "${PRESET_NET_STATIC_DNS}" ]]; then       YAML+="      nameservers:\n"; fi
-		if [[ -n "${PRESET_NET_STATIC_DNS}" ]]; then       YAML+="        addresses: [$PRESET_NET_STATIC_DNS]\n"; fi
+		printf -v yaml '%s      addresses:\n' "$yaml"
+		printf -v yaml '%s        - %s/%s\n' "$yaml" "$PRESET_NET_STATIC_IP" "$PRESET_NET_STATIC_MASK"
+		[[ -n "${PRESET_NET_STATIC_GATEWAY}" ]] && printf -v yaml '%s      routes:\n' "$yaml"
+		[[ -n "${PRESET_NET_STATIC_GATEWAY}" ]] && printf -v yaml '%s        - to: default\n' "$yaml"
+		[[ -n "${PRESET_NET_STATIC_GATEWAY}" ]] && printf -v yaml '%s          via: %s\n' "$yaml" "$PRESET_NET_STATIC_GATEWAY"
+		[[ -n "${PRESET_NET_STATIC_DNS}" ]] && printf -v yaml '%s      nameservers:\n' "$yaml"
+		[[ -n "${PRESET_NET_STATIC_DNS}" ]] && printf -v yaml '%s        addresses: [%s]\n' "$yaml" "$PRESET_NET_STATIC_DNS"
 	else
-		YAML+="      dhcp4: yes\n"
-		YAML+="      dhcp6: yes\n"
+		printf -v yaml '%s      dhcp4: yes\n' "$yaml"
+		printf -v yaml '%s      dhcp6: yes\n' "$yaml"
 	fi
 	if [[ "${PRESET_NET_WIFI_ENABLED}" == 1 ]]; then
-		if [[ -n "${PRESET_NET_WIFI_COUNTRYCODE}" ]]; then YAML+="      regulatory-domain: $PRESET_NET_WIFI_COUNTRYCODE\n"; fi
-		if [[ -n "${PRESET_NET_WIFI_SSID}" ]]; then        YAML+="      access-points:\n"; fi
-		if [[ -n "${PRESET_NET_WIFI_SSID}" ]]; then        YAML+="        \"$PRESET_NET_WIFI_SSID\":\n"; fi
-		if [[ -n "${PRESET_NET_WIFI_KEY}" ]]; then         YAML+="          password: \"$PRESET_NET_WIFI_KEY\"\n" ; fi
+		[[ -n "${PRESET_NET_WIFI_COUNTRYCODE}" ]] && printf -v yaml '%s      regulatory-domain: %s\n' "$yaml" "$(yaml_quote "${PRESET_NET_WIFI_COUNTRYCODE}")"
+		[[ -n "${PRESET_NET_WIFI_SSID}" ]] && printf -v yaml '%s      access-points:\n' "$yaml"
+		[[ -n "${PRESET_NET_WIFI_SSID}" ]] && printf -v yaml '%s        %s:\n' "$yaml" "$(yaml_quote "${PRESET_NET_WIFI_SSID}")"
+		[[ -n "${PRESET_NET_WIFI_KEY}" ]] && printf -v yaml '%s          password: %s\n' "$yaml" "$(yaml_quote "${PRESET_NET_WIFI_KEY}")"
 	fi
-	printf "%s" "$YAML"
+	printf '%s' "$yaml"
 }
 
 do_firstrun_automated_network_configuration()
@@ -135,47 +195,44 @@ do_firstrun_automated_network_configuration()
 				local CONFIG_NAME="-static"
 			fi
 
-			# at least one device has to exits
-			if [[ -n $eth_index || -n $wlan_index ]]; then
+			local yaml_content
 
-				# - Wifi enable
-				if [[ $PRESET_NET_WIFI_ENABLED == 1 ]]; then
+			# - Wifi enable
+			if [[ $PRESET_NET_WIFI_ENABLED == 1 ]]; then
 
-						DEVICE_NAME=${wlan_index}
-						DEVTYPE=wifis
-						local _f="/etc/netplan/30-${DEVTYPE}${CONFIG_NAME}.yaml"
-						if echo -e "$(createYAML)" > "${_f}.tmp"; then
-							atomic_write "${_f}.tmp" "${_f}" 600 || return 1
-						else
-							rm -f "${_f}.tmp"
-							return 1
-						fi
-						PRESET_NET_ETHERNET_ENABLED=0
-						netplan apply > /dev/null 2>&1
-
-				# - Ethernet enable
-				elif [[ $PRESET_NET_ETHERNET_ENABLED == 1 ]]; then
-
-						# remove dhcp config
-						rm -f /etc/netplan/10-dhcp-all-interfaces.yaml
-
-						DEVICE_NAME=${eth_index}
-						DEVTYPE=ethernets
-						local _f="/etc/netplan/30-${DEVTYPE}${CONFIG_NAME}.yaml"
-						if echo -e "$(createYAML)" > "${_f}.tmp"; then
-							atomic_write "${_f}.tmp" "${_f}" 600 || return 1
-						else
-							rm -f "${_f}.tmp"
-							return 1
-						fi
-						PRESET_NET_WIFI_ENABLED=0
-						netplan apply > /dev/null 2>&1
+				# Only touch Netplan when the adapter type the preset selects
+				# actually exists.
+				if [[ -z "${wlan_index}" ]]; then
+					echo "Error: preset enables Wi-Fi but no wireless adapter was found; keeping the previous network configuration." >&2
+					return 1
 				fi
+				DEVICE_NAME=${wlan_index}
+				DEVTYPE=wifis
+				yaml_content=$(createYAML) || return 1
+				replace_netplan_file "/etc/netplan/30-${DEVTYPE}${CONFIG_NAME}.yaml" "$yaml_content" "" || return 1
+				PRESET_NET_ETHERNET_ENABLED=0
 
+			# - Ethernet enable
+			elif [[ $PRESET_NET_ETHERNET_ENABLED == 1 ]]; then
+
+				if [[ -z "${eth_index}" ]]; then
+					echo "Error: preset enables Ethernet but no Ethernet adapter was found; keeping the previous network configuration." >&2
+					return 1
+				fi
+				DEVICE_NAME=${eth_index}
+				DEVTYPE=ethernets
+				yaml_content=$(createYAML) || return 1
+				# The default catch-all DHCP file is removed together with the
+				# replacement; replace_netplan_file restores both when the
+				# apply fails.
+				replace_netplan_file "/etc/netplan/30-${DEVTYPE}${CONFIG_NAME}.yaml" "$yaml_content" "/etc/netplan/10-dhcp-all-interfaces.yaml" || return 1
+				PRESET_NET_WIFI_ENABLED=0
 			fi
+
 		fi
 	fi
 } #do_firstrun_automated_network_configuration
+
 
 # Try to retrieve the local IP address to display
 get_local_ip_addr() {
@@ -392,7 +449,19 @@ set_timezone_and_locales() {
 
 						# generate config
 						local _f="/etc/netplan/30-wifis-dhcp.yaml"
-						if cat <<- EOF > "${_f}.tmp"
+						# Keep the previous file (a preset may have installed one)
+						# so a failed interactive attempt can restore it later.
+						if [[ -z "${WIFI_PREV_FILE+x}" ]]; then
+							if [[ -f "${_f}" ]]; then
+								WIFI_PREV_FILE="${_f}.firstlogin-backup.$$"
+								cp -p -- "${_f}" "${WIFI_PREV_FILE}" || return 1
+							else
+								WIFI_PREV_FILE=""
+							fi
+						fi
+						local wifi_tmp
+						wifi_tmp=$(mktemp "${_f}.tmp.XXXXXXXX") || return 1
+						if cat <<- EOF > "${wifi_tmp}"
 						# Created by Armbian firstlogin script
 						network:
 						  wifis:
@@ -400,32 +469,40 @@ set_timezone_and_locales() {
 						      dhcp4: yes
 						      dhcp6: yes
 						      access-points:
-						        "$SSID":
-						         password: "${password}"
+						        $(yaml_quote "${SSID}"):
+						          password: $(yaml_quote "${password}")
 						EOF
 						then
-							atomic_write "${_f}.tmp" "${_f}" 600 || return 1
+							atomic_write "${wifi_tmp}" "${_f}" 600 || return 1
 						else
-							rm -f "${_f}.tmp"
+							rm -f "${wifi_tmp}"
 							return 1
 						fi
 
-						# apply to netplan
+
+						# apply to netplan; --timeout is a `netplan try` option,
+						# not an `apply` option, and the result must be known
+						# before anything probes the link
 						systemctl daemon-reload
-						netplan apply --timeout 0 2>/dev/null
+						apply_ok=0
+						if netplan apply; then
+							apply_ok=1
+						else
+							echo "Error: netplan apply failed for the selected network." >&2
+						fi
 
 						# wireless link probing
 						pinging=10
 						broken=1
 						WIRELESSLINK=""
 						echo ""
-						while [[ ${pinging} -gt 1 && -n "${input}" && -n "${password}" ]]; do
+						while [[ ${apply_ok} == 1 && ${pinging} -gt 1 && -n "${password}" ]]; do
 							pinging=$(( pinging - 1 ))
 							printf "\rProbing wireless link ($pinging)"
-							WIRELESSLINK=$(iw "${WIFI_DEVICE}" link 2> /dev/null | grep "$SSID")
+							WIRELESSLINK=$(iw "${WIFI_DEVICE}" link 2> /dev/null | grep -F -- "${SSID}")
 							sleep 2
 							# exit if connection is suffesful
-							if [[ "${WIRELESSLINK}" == *$SSID* ]]; then
+							if [[ "${WIRELESSLINK}" == *"${SSID}"* ]]; then
 								broken=0
 								break
 							fi
@@ -438,7 +515,7 @@ set_timezone_and_locales() {
 						broken=1
 						pinging=10
 
-						while [[ ${pinging} -gt 1 && -n "${input}" && -n "${password}" && "${WIRELESSLINK}" == *$SSID* ]]; do
+						while [[ ${pinging} -gt 1 && -n "${password}" && "${WIRELESSLINK}" == *"${SSID}"* ]]; do
 							pinging=$(( pinging - 1 ))
 							printf "\rProbing internet connection ($pinging)"
 							PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
@@ -458,9 +535,20 @@ set_timezone_and_locales() {
 
 						if [[ ${broken} == 1 ]]; then
 							echo -e "\n\x1B[91mUnable to connect to Access Point\x1B[0m.\n"
-							rm -f /etc/netplan/30-wifis-dhcp.yaml
-							netplan apply --timeout 0 2>/dev/null
+							# A failed interactive attempt must not destroy a
+							# working configuration (e.g. one installed by a
+							# preset): restore the previous file and reapply it.
+							if [[ -n "${WIFI_PREV_FILE}" ]]; then
+								atomic_write "${WIFI_PREV_FILE}" "${_f}" 600 || rm -f -- "${_f}"
+							else
+								rm -f -- "${_f}"
+							fi
+							netplan apply || echo "Error: netplan apply failed while restoring the previous Wi-Fi configuration." >&2
 							systemctl daemon-reload
+						else
+							if [[ -n "${WIFI_PREV_FILE}" ]]; then
+								rm -f -- "${WIFI_PREV_FILE}"
+							fi
 						fi
 
 				fi # detected or not detected wireless network
