@@ -97,8 +97,7 @@ profile_field() {
 }
 
 # Wrapper mirroring real nmcli for profile queries: a missing profile gets
-# the error on stderr and exit status 10; the runtime ignores the status and
-# reads the empty stdout as "no such profile".
+# the error on stderr and exit status 10. A selected field may also fail.
 profile_query() {
 	local out
 	out="$(profile_field "${2}" "$1")" \
@@ -116,10 +115,21 @@ case "${cmd}" in
 	-g)
 		field="$1"; object="$2"; sub="$3"; name="$4"
 		[[ "${sub}" == "show" ]] || unsupported "$@"
+		if [[ "${object}" == connection && "${field}" != connection.uuid ]]; then
+			[[ "${name}" == uuid ]] || unsupported "$@"
+			name="$5"
+		fi
+		[[ "${MPWRD_TEST_FAIL_FIELD:-}" != "${field}" ]] || exit 10
 		case "${object}.${field}" in
 			device.GENERAL.STATE) device_field "${name}" 3 ;;
 			device.GENERAL.AUTOCONNECT) device_field "${name}" 4 ;;
-			connection.connection.uuid) profile_query 5 "${name}" ;;
+			connection.connection.uuid)
+				if [[ -n "${MPWRD_TEST_AMBIGUOUS_UUID:-}" ]]; then
+					printf '%s\n%s\n' "${name}" "9f4c40d6-6d2f-4a75-9e2c-8f5fbc6a1d31"
+				else
+					profile_query 5 "${name}"
+				fi
+				;;
 			connection.connection.autoconnect) profile_query 4 "${name}" ;;
 			connection.connection.type) profile_query 2 "${name}" ;;
 			connection.connection.interface-name) profile_query 3 "${name}" ;;
@@ -132,7 +142,7 @@ case "${cmd}" in
 		awk -F: '{ print $1 ":" $2 }' "${NM_DEVICES}"
 		;;
 	connection)
-		[[ "${1:-}" == "up" ]] || unsupported "$@"
+		[[ "${1:-}" == "up" && "${2:-}" == "uuid" ]] || unsupported "$@"
 		printf 'connection %s\n' "$*" >> "${NM_ACTIONS}"
 		[[ -n "${MPWRD_TEST_FAIL_UP:-}" ]] && exit 1
 		;;
@@ -263,8 +273,8 @@ add_profile "${P_WIRED}" "802-3-ethernet" "" "yes"
 add_profile "${P_WIFI}" "802-11-wireless" "" "yes"
 write_config "${P_WIRED}" "${P_WIFI}"
 run_recovery "0"
-expect_action "connection up ${P_WIRED} ifname eth0" "localized state strings"
-expect_action "connection up ${P_WIFI} ifname wlan0" "localized state strings"
+expect_action "connection up uuid ${P_WIRED} ifname eth0" "localized state strings"
+expect_action "connection up uuid ${P_WIFI} ifname wlan0" "localized state strings"
 expect_action_count 2 "localized state strings"
 pass "localized output independence"
 
@@ -292,7 +302,7 @@ add_device "eth0" "ethernet" "30 (disconnected)" "yes"
 add_profile "${P_WIRED}" "802-3-ethernet" "" "yes"
 write_config "deleted-profile" "${P_WIRED}"
 run_recovery "0"
-expect_action "connection up ${P_WIRED} ifname eth0" "unknown config entry"
+expect_action "connection up uuid ${P_WIRED} ifname eth0" "unknown config entry"
 expect_action_count 1 "unknown config entry"
 expect_message "no such NetworkManager profile" "unknown config entry"
 pass "unknown profile ignored"
@@ -305,7 +315,7 @@ add_device "eth0" "ethernet" "30 (disconnected)" "yes"
 add_profile "${P_WIRED}" "802-3-ethernet" "" "yes"
 write_config "# wired profile" "" "  ${P_WIRED}  "
 run_recovery "0"
-expect_action "connection up ${P_WIRED} ifname eth0" "eligible recovery"
+expect_action "connection up uuid ${P_WIRED} ifname eth0" "eligible recovery"
 expect_action_count 1 "eligible recovery"
 expect_message "activating eligible profile ${P_WIRED}" "eligible recovery"
 expect_no_device_commands "eligible recovery"
@@ -341,7 +351,7 @@ add_device "eth1" "ethernet" "30 (disconnected)" "yes"
 add_profile "${P_WIRED}" "802-3-ethernet" "eth1" "yes"
 write_config "${P_WIRED}"
 run_recovery "0"
-expect_action "connection up ${P_WIRED} ifname eth1" "bound interface recovery"
+expect_action "connection up uuid ${P_WIRED} ifname eth1" "bound interface recovery"
 expect_action_count 1 "bound interface recovery"
 pass "interface binding respected"
 
@@ -370,5 +380,25 @@ run_recovery "0"
 expect_no_actions "symlinked config"
 expect_message "refusing config" "symlinked config"
 pass "symlinked config refused"
+
+# Missing authorization or binding facts must not permit activation.
+rm -f "${CONFIG_FILE}"
+for field in connection.autoconnect connection.interface-name GENERAL.AUTOCONNECT; do
+	reset_fixtures
+	add_device "eth0" "ethernet" "30 (disconnected)" "yes"
+	add_profile "${P_WIRED}" "802-3-ethernet" "" "yes"
+	write_config "${P_WIRED}"
+	export MPWRD_TEST_FAIL_FIELD="${field}"
+	run_recovery "0"
+	unset MPWRD_TEST_FAIL_FIELD
+	expect_no_actions "failed ${field} query"
+done
+pass "failed authorization queries refuse recovery"
+
+export MPWRD_TEST_AMBIGUOUS_UUID=1
+run_recovery "0"
+unset MPWRD_TEST_AMBIGUOUS_UUID
+expect_no_actions "ambiguous profile UUID"
+pass "ambiguous profile UUID refused"
 
 printf '%s test scenarios passed\n' "${tests_run}"

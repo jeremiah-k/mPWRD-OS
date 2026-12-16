@@ -81,11 +81,10 @@ device_state_num() {
 	esac
 }
 
-# connection.<field> of a profile. A missing profile answers with an error
-# on stderr, a nonzero exit status and empty stdout, so empty output is the
-# missing-profile signal; the exit status is ignored.
+# Query an already resolved profile by UUID. A failed query is distinct
+# from an affirmative empty interface binding.
 profile_field() {
-	nmcli -g "$2" connection show "$1" 2>/dev/null
+	nmcli -g "$2" connection show uuid "$1" 2>/dev/null
 }
 
 # One eligible profile id per line. A missing config opts the device out
@@ -113,16 +112,21 @@ eligible_profiles() {
 recover_profile() {
 	local entry="$1" profile_uuid auto ptype dtype bound dev type state devauto
 
-	profile_uuid="$(profile_field "${entry}" connection.uuid)"
-	if [[ -z "${profile_uuid}" ]]; then
+	if ! profile_uuid="$(nmcli -g connection.uuid connection show "${entry}" 2>/dev/null)"; then
 		log "${entry}: no such NetworkManager profile; check ${CONFIG_FILE}"
 		return 0
 	fi
+	# A name may resolve ambiguously. Once resolved, all reads and the
+	# activation must refer to the same UUID, not the mutable profile name.
+	if [[ ! "${profile_uuid}" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+		log "${entry}: missing or ambiguous profile UUID; skipping recovery"
+		return 0
+	fi
 
-	auto="$(profile_field "${entry}" connection.autoconnect)"
-	[[ "${auto}" == "no" ]] && return 0
+	auto="$(profile_field "${profile_uuid}" connection.autoconnect)" || return 0
+	[[ "${auto}" == "yes" ]] || return 0
 
-	ptype="$(profile_field "${entry}" connection.type)"
+	ptype="$(profile_field "${profile_uuid}" connection.type)" || return 0
 	case "${ptype}" in
 		802-3-ethernet) dtype="ethernet" ;;
 		802-11-wireless) dtype="wifi" ;;
@@ -132,17 +136,17 @@ recover_profile() {
 			;;
 	esac
 
-	bound="$(profile_field "${entry}" connection.interface-name)"
+	bound="$(profile_field "${profile_uuid}" connection.interface-name)" || return 0
 
 	while IFS=: read -r dev type; do
 		[[ -n "${dev}" && "${type}" == "${dtype}" ]] || continue
 		[[ -z "${bound}" || "${dev}" == "${bound}" ]] || continue
 		state="$(device_state_num "${dev}")"
 		[[ "${state}" == "${DEVICE_STATE_DISCONNECTED}" ]] || continue
-		devauto="$(device_field "${dev}" GENERAL.AUTOCONNECT)"
-		[[ "${devauto}" == "no" ]] && continue
+		devauto="$(device_field "${dev}" GENERAL.AUTOCONNECT)" || continue
+		[[ "${devauto}" == "yes" ]] || continue
 		log "${dev}: disconnected; activating eligible profile ${entry}"
-		if nmcli connection up "${entry}" ifname "${dev}" >/dev/null 2>&1; then
+		if nmcli connection up uuid "${profile_uuid}" ifname "${dev}" >/dev/null 2>&1; then
 			return 0
 		fi
 		log "activation failed for ${entry} on ${dev}"
