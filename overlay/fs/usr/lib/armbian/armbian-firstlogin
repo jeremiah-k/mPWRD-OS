@@ -620,8 +620,10 @@ set_timezone_and_locales() {
 
 	# Detection can also be refused or answered too late. Offer manual entry
 	# so configuration still happens on first login; an empty answer keeps
-	# the skip path below.
-	if [[ -z "${CCODE:-}" ]]; then
+	# the skip path below. An explicit PRESET_LOCALE makes the prompt
+	# unnecessary.
+	if [[ -z "${CCODE:-}" && -z "${PRESET_LOCALE:-}" ]]; then
+
 		while true; do
 			read -r -p "Location could not be detected. Enter your country code (e.g. US), or press Enter to skip: " response
 			response="${response^^}"
@@ -647,16 +649,30 @@ set_timezone_and_locales() {
 			break
 		fi
 	done
-	# change it only if we have a match and if we agree
+	# change it only if we have a match and if we agree; declining applies to
+	# location-derived settings only, explicit presets below still apply
 	if [[ "${response}" =~ ^(N|n)$ ]]; then
 		unset CCODE TZDATA
 	fi
 
-	LOCALES=$(grep territory /usr/share/i18n/locales/* | grep _"$CCODE" | cut -d ":" -f 1 | cut -d "/" -f 6 |
-		xargs -I{} grep {} /usr/share/i18n/SUPPORTED | grep "UTF-8$" | cut -d " " -f 1)
-	# UTF8 is not present everywhere so check again in case it returns empty value
-	[[ -z "$LOCALES" ]] && LOCALES=$(grep territory /usr/share/i18n/locales/* | grep _"$CCODE" | cut -d ":" -f 1 | cut -d "/" -f 6 |
-		xargs -I{} grep {} /usr/share/i18n/SUPPORTED | cut -d " " -f 1)
+	# Explicit presets resolve before geolocation: detection failing must
+	# not ignore PRESET_LOCALE or PRESET_TIMEZONE.
+	if [[ -n "${PRESET_LOCALE:-}" ]]; then
+		LOCALES="${PRESET_LOCALE}"
+	elif [[ -n "${CCODE:-}" ]]; then
+		LOCALES=$(grep territory /usr/share/i18n/locales/* | grep _"$CCODE" | cut -d ":" -f 1 | cut -d "/" -f 6 |
+			xargs -I{} grep {} /usr/share/i18n/SUPPORTED | grep "UTF-8$" | cut -d " " -f 1)
+		# UTF8 is not present everywhere so check again in case it returns empty value
+		[[ -z "$LOCALES" ]] && LOCALES=$(grep territory /usr/share/i18n/locales/* | grep _"$CCODE" | cut -d ":" -f 1 | cut -d "/" -f 6 |
+			xargs -I{} grep {} /usr/share/i18n/SUPPORTED | cut -d " " -f 1)
+	else
+		LOCALES=""
+	fi
+
+	if [[ -n "${PRESET_TIMEZONE:-}" ]]; then
+		TZDATA="${PRESET_TIMEZONE}"
+	fi
+
 	# Without a usable region, preset, or detected timezone nothing can be
 	# configured. Skip the setup entirely: the rewrites below would empty
 	# the default locale, uncomment every entry in locale.gen, and leave
@@ -688,25 +704,30 @@ set_timezone_and_locales() {
 				fi
 			done
 		fi
-	else
-		LOCALES=$PRESET_LOCALE
 	fi
 
-	if [[ "${LOCALES}" != *Skip* ]]; then
+	LOCALE_SKIPPED=0
+	if [[ "${LOCALES:-}" == *Skip* ]]; then
+		echo ""
+		echo "Locale generation skipped as requested."
+		LOCALES=""
+		LOCALE_SKIPPED=1
+	fi
 
-		if [ -z "${PRESET_TIMEZONE}" ];then
-			# if TZDATA was not detected, we need to select one
-			if [[ -z ${TZDATA} ]]; then
-				TZDATA=$(tzselect | tail -1)
-			fi
-			echo ""
-		else
-			TZDATA=$PRESET_TIMEZONE
-		fi
+	# Timezone: an explicit preset wins, then the detected value; tzselect
+	# runs only when the locale choice kept the run going (same prompt
+	# surface as before) and nothing was detected or preset.
+	if [[ -z "${PRESET_TIMEZONE:-}" && -z "${TZDATA:-}" && "${LOCALE_SKIPPED}" == 0 ]]; then
+		TZDATA=$(tzselect | tail -1)
+		echo ""
+	fi
 
+	if [[ -n "${TZDATA:-}" ]]; then
 		timedatectl set-timezone "${TZDATA}" || true
 		dpkg-reconfigure --frontend=noninteractive tzdata > /dev/null 2>&1
+	fi
 
+	if [[ -n "${LOCALES:-}" ]]; then
 		# change default locales (atomic write)
 		local _f="/etc/default/locale"
 		if sed "s/=.*/=$(echo ${LOCALES} | cut -d" " -f1)/g" "${_f}" > "${_f}.tmp"; then
