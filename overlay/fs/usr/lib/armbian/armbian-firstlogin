@@ -1405,7 +1405,10 @@ if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
 			# Empty entries never reach passwd; keep the root password.
 			echo -e "Rejected - password cannot be empty. Try again [${REPEATS}]."
 			REPEATS=$((REPEATS - 1))
-		elif [[ -n $password ]]; then
+		else
+			# Any remaining combination is a mismatch (including an empty
+			# repeat), and must consume an attempt like any other rejection:
+			# an uncounted rejection would prompt forever.
 			echo -e "Rejected - \e[0;31mpasswords do not match.\x1B[0m Try again [${REPEATS}]."
 			REPEATS=$((REPEATS - 1))
 		fi
