@@ -678,25 +678,21 @@ set_timezone_and_locales() {
 	# Call the geolocation API and capture the output. The request carries
 	# this machine's public IP, so it goes over an authenticated (https)
 	# endpoint; the manual country-code fallback below still applies.
+	# .timezone is an object, so the id field is what timedatectl consumes;
+	# every field answers an empty string when the API cannot supply it.
 	RES=$(
 		curl --max-time 5 -s "https://ipwho.is/${PUBLIC_IP}" |
-			jq '.timezone, .country, .country_code' |
-			while read -r TIMEZONE; do
-				read -r COUNTRY
-				read -r COUNTRYCODE
-				echo "${TIMEZONE},${COUNTRY},${COUNTRYCODE}" | tr --delete '"\n'
-			done
+			jq -r '"\(.timezone.id // ""),\(.country // ""),\(.country_code // "")"'
 	)
 
 
 	TZDATA=$(echo "${RES}" | cut -d"," -f1)
 	CCODE=$(echo "${RES}" | cut -d"," -f3 | xargs)
 
-	# A geolocation API without connectivity answers with a JSON null, which
-	# jq renders as the literal string "null". Letting that string through
-	# produced a "null" timezone, an empty locale list, and a locale-gen run
-	# without a usable argument, which compiles every locale in locale.gen.
-	[[ "${TZDATA}" == "null" || -z "${TZDATA}" ]] && unset TZDATA CCODE
+	# Missing fields answer as empty strings above; an empty timezone must
+	# reach neither timedatectl nor the locale-gen run, which without a
+	# usable argument compiles every locale in locale.gen.
+	[[ -z "${TZDATA}" ]] && unset TZDATA CCODE
 
 	# Detection can also be refused or answered too late. Offer manual entry
 	# so configuration still happens on first login; an empty answer keeps

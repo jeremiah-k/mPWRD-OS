@@ -313,6 +313,36 @@ out=$(sandbox_run '
 	sandbox_result
 ')
 report "timezone-only preset clears marker without touching locale" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+# Geolocation answers are routed per endpoint by the curl shim config:
+# the ipinfo call yields an address, the ipwho.is call the case's JSON.
+curlcfg="${SANDBOX}/curl-geo.cfg"
+{
+	printf 'case "$*" in\n'
+	printf '\t*ipinfo.io*) printf "203.0.113.9\\n"; exit 0 ;;\n'
+	printf '\t*ipwho.is*) printf "%%s\\n" "${IPWHO_JSON:-}"; exit 0 ;;\n'
+	printf 'esac\nexit 1\n'
+} > "$curlcfg"
+out=$(CURL_CONFIG="$curlcfg" IPWHO_JSON='{"timezone":{"id":"Europe/Vienna"},"country":"Austria","country_code":"AT"}' SET_LANG_BASED_ON_LOCATION=y sandbox_run '
+	mark_timezone_locale_pending
+	set_timezone_and_locales < /dev/null > /dev/null 2>&1
+	assert_eq 0 "$?" "geolocation answer configures the run"
+	grep -q "timedatectl set-timezone Europe/Vienna" "$SHIMLOG"
+	assert_eq 0 "$?" "timezone id taken from the JSON object, not its braces"
+	grep -q "locale-gen de_AT.UTF-8" "$SHIMLOG"
+	assert_eq 0 "$?" "country code resolved to the matching locale"
+	assert_no_file /var/lib/mpwrd/timezone-locale-pending "marker cleared after detection"
+	sandbox_result
+')
+report "geolocation json supplies timezone id and country code" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+
+out=$(CURL_CONFIG="$curlcfg" IPWHO_JSON='{"success":false,"message":"Invalid IP"}' SET_LANG_BASED_ON_LOCATION=y sandbox_run '
+	set_timezone_and_locales < /dev/null > /dev/null 2>&1
+	assert_eq 0 "$?" "unusable geolocation answer still skips cleanly"
+	assert_file /var/lib/mpwrd/timezone-locale-pending "pending marker created on skip"
+	assert_eq "0" "$(grep -c "timedatectl set-timezone" "$SHIMLOG")" "unusable answer never reaches timedatectl"
+	sandbox_result
+')
+report "unusable geolocation answer keeps the skip path" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
 # --- YAML serialization -----------------------------------------------------
 out=$(sandbox_run '
