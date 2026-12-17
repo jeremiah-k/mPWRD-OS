@@ -272,6 +272,36 @@ out=$(sandbox_run '
 	sandbox_result
 ')
 report "interrupt keeps marker and exits 130" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+out=$(sandbox_run '
+	printf "PRESET_X=1\n" > /root/.not_logged_in_yet
+	# A live candidate change, registered exactly as replace_netplan_file
+	# and the Wi-Fi wizard register it while applying or probing.
+	printf "candidate\n" > /etc/netplan/30-wifis-dhcp.yaml
+	printf "previous\n" > /etc/netplan/30-wifis-dhcp.yaml.firstlogin-backup.42
+	register_netplan_rollback "/etc/netplan/30-wifis-dhcp.yaml" "/etc/netplan/30-wifis-dhcp.yaml.firstlogin-backup.42" "" ""
+	( check_abort ) < /dev/null > /dev/null 2>&1
+	assert_eq 130 "$?" "interrupt exits with distinct status"
+	assert_eq "previous" "$(cat /etc/netplan/30-wifis-dhcp.yaml)" "candidate rolled back to the backup"
+	assert_no_file "/etc/netplan/30-wifis-dhcp.yaml.firstlogin-backup.42" "backup consumed by the restore"
+	grep -q "netplan apply" "$SHIMLOG"
+	assert_eq 0 "$?" "restored configuration reapplied"
+	assert_file /root/.not_logged_in_yet "pending marker survives interrupt"
+	# A candidate with no previous file is removed by the same handler.
+	printf "candidate\n" > /etc/netplan/30-wifis-dhcp.yaml
+	register_netplan_rollback "/etc/netplan/30-wifis-dhcp.yaml" "" "" ""
+	( check_abort ) < /dev/null > /dev/null 2>&1
+	assert_no_file "/etc/netplan/30-wifis-dhcp.yaml" "candidate without a previous file is removed"
+	# A run that restored its own change (success or failed-attempt path)
+	# clears the registration; an interrupt afterwards stays side-effect
+	# free.
+	clear_netplan_rollback
+	: > "$SHIMLOG"
+	( check_abort ) < /dev/null > /dev/null 2>&1
+	assert_eq 130 "$?" "unregistered interrupt exits the same"
+	assert_eq "" "$(cat "$SHIMLOG")" "unregistered interrupt touches nothing"
+	sandbox_result
+')
+report "interrupt rolls back the active network change" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
 # --- netmask conversion -----------------------------------------------------
 out=$(sandbox_run '
