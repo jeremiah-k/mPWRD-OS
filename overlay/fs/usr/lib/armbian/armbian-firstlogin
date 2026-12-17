@@ -39,11 +39,16 @@ clear_timezone_locale_pending() {
 
 settle_timezone_locale_pending() {
 	# Record the MOTD pending state according to what this run actually
-	# configured: the marker is cleared only when a timezone or a locale
-	# was set up, and kept (or created) when the machine keeps the defaults
-	# -- e.g. when the operator picks "Skip generating locales" and no
-	# timezone is known.
-	if [[ -n "${LOCALES:-}" || -n "${TZDATA:-}" ]]; then
+	# configured: the marker is cleared only when a locale was generated or
+	# a timezone set attempt succeeded. A failed timezone set
+	# (TIMEZONE_SET=0) keeps the marker, as does a run that kept the
+	# defaults -- e.g. when the operator picks "Skip generating locales"
+	# and no timezone is known.
+	if [[ "${TIMEZONE_SET:-}" == 0 ]]; then
+		mark_timezone_locale_pending
+		return 0
+	fi
+	if [[ -n "${LOCALES:-}" || -n "${TIMEZONE_SET:-}" ]]; then
 		clear_timezone_locale_pending
 	else
 		mark_timezone_locale_pending
@@ -798,9 +803,19 @@ set_timezone_and_locales() {
 		echo ""
 	fi
 
+	TIMEZONE_SET=""
 	if [[ -n "${TZDATA:-}" ]]; then
-		timedatectl set-timezone "${TZDATA}" || true
-		dpkg-reconfigure --frontend=noninteractive tzdata > /dev/null 2>&1
+		# The step stays best-effort (it runs after the root password and
+		# the account already changed), but a failed set must not count as
+		# configured: the pending marker below stays so the MOTD notice
+		# keeps advertising the setup.
+		if timedatectl set-timezone "${TZDATA}"; then
+			TIMEZONE_SET=1
+			dpkg-reconfigure --frontend=noninteractive tzdata > /dev/null 2>&1
+		else
+			echo -e "\n\e[0;31mError:\e[0m setting the timezone to '${TZDATA}' failed; the pending-setup notice stays active." >&2
+			TIMEZONE_SET=0
+		fi
 	fi
 
 	if [[ -n "${LOCALES:-}" ]]; then

@@ -51,7 +51,7 @@ shim curl '#!/bin/sh
 exit 1'
 shim timedatectl '#!/bin/sh
 printf "timedatectl %s\n" "$*" >> "$SHIMLOG"
-exit 0'
+exit "${TIMEDATECTL_STATUS:-0}"'
 shim dpkg-reconfigure '#!/bin/sh
 exit 0'
 shim tzselect '#!/bin/sh
@@ -157,7 +157,7 @@ printf '/bin/sh\n/bin/bash\n/bin/zsh\n/bin/bash-static\n/bin/dash\n' > /etc/shel
 printf 'BOARD_NAME=testboard\nVENDOR=mPWRD\nVERSION=1.0\n' > /etc/armbian-release
 mkdir -p /etc/skel /etc/default /etc/netplan /etc/ssh /etc/lightdm/lightdm.conf.d
 printf 'SHELL=/bin/sh\n' > /etc/default/useradd
-printf '#  en_US.UTF-8 UTF-8\n#  de_DE.UTF-8 UTF-8\n' > /etc/locale.gen
+printf '# en_US.UTF-8 UTF-8\n# de_DE.UTF-8 UTF-8\n' > /etc/locale.gen
 printf 'LANG=C.UTF-8\n' > /etc/default/locale
 printf '# /etc/skel stub\n' > /etc/skel/.profile
 PATH="${SHIMDIR}:$PATH"
@@ -288,11 +288,17 @@ out=$(sandbox_run '
 	assert_no_file /var/lib/mpwrd/timezone-locale-pending "configured locale clears the marker"
 	mark_timezone_locale_pending
 	LOCALES=""
-	TZDATA=Etc/UTC
+	TIMEZONE_SET=1
 	settle_timezone_locale_pending
-	assert_no_file /var/lib/mpwrd/timezone-locale-pending "configured timezone clears the marker"
+	assert_no_file /var/lib/mpwrd/timezone-locale-pending "successful timezone set clears the marker"
+	mark_timezone_locale_pending
+	LOCALES=de_DE.UTF-8
+	TIMEZONE_SET=0
+	settle_timezone_locale_pending
+	assert_file /var/lib/mpwrd/timezone-locale-pending "failed timezone set keeps the marker"
 	LOCALES=""
 	TZDATA=""
+	TIMEZONE_SET=""
 	settle_timezone_locale_pending
 	assert_file /var/lib/mpwrd/timezone-locale-pending "defaults re-create the marker"
 	sandbox_result
@@ -458,9 +464,29 @@ out=$(sandbox_run '
 	assert_eq 0 "$?" "preset timezone applied"
 	grep -q "LANG=de_DE.UTF-8" /etc/default/locale
 	assert_eq 0 "$?" "default locale updated"
+	grep -q "^de_DE.UTF-8 UTF-8" /etc/locale.gen
+	assert_eq 0 "$?" "preset locale uncommented in locale.gen"
+	grep -q "^# en_US.UTF-8 UTF-8" /etc/locale.gen
+	assert_eq 0 "$?" "other entries stay commented"
 	sandbox_result
 ')
 report "explicit presets configure timezone/locale and clear marker" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+
+out=$(sandbox_run '
+	mark_timezone_locale_pending
+	export TIMEDATECTL_STATUS=1
+	PRESET_LOCALE=de_DE.UTF-8
+	PRESET_TIMEZONE=Etc/UTC
+	set_timezone_and_locales < /dev/null > /dev/null 2>&1
+	assert_eq 0 "$?" "failed timezone set keeps the run best-effort"
+	assert_file /var/lib/mpwrd/timezone-locale-pending "pending marker kept when the set failed"
+	grep -q "timedatectl set-timezone Etc/UTC" "$SHIMLOG"
+	assert_eq 0 "$?" "timezone set attempted"
+	grep -q "^de_DE.UTF-8 UTF-8" /etc/locale.gen
+	assert_eq 0 "$?" "locale work continues after the failed set"
+	sandbox_result
+')
+report "failed timezone set keeps the pending marker" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
 out=$(sandbox_run '
 	mark_timezone_locale_pending
