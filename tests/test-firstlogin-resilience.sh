@@ -46,8 +46,21 @@ shim() {
 }
 
 mkdir -p "$SHIM"
+# The helpers stage downloads with curl -o, so the shim redirects the
+# config's output into the -o target the way a real curl would on retry.
 shim curl '#!/bin/sh
-[ -n "${CURL_CONFIG:-}" ] && [ -f "$CURL_CONFIG" ] && . "$CURL_CONFIG"
+out=""
+prev=""
+for a in "$@"; do
+	[ "$prev" = "-o" ] && out="$a"
+	prev="$a"
+done
+[ -n "${CURL_CONFIG:-}" ] && [ -f "$CURL_CONFIG" ] || exit 1
+if [ -n "$out" ]; then
+	. "$CURL_CONFIG" > "$out"
+else
+	. "$CURL_CONFIG"
+fi
 exit 1'
 shim timedatectl '#!/bin/sh
 printf "timedatectl %s\n" "$*" >> "$SHIMLOG"
@@ -399,6 +412,24 @@ out=$(CURL_CONFIG="$curlcfg" sandbox_run '
 	sandbox_result
 ')
 report "preset fetch normalizes CRLF and installs 0600" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+# The curl shim records every argument, so the transport contract of both
+# download helpers is pinned even though no real server is involved.
+curlcfg="${SANDBOX}/curl-args.cfg"
+printf 'printf "%%s\\n" "$@" >> "$CURL_ARGS_LOG"\nexit 1\n' > "$curlcfg"
+argslog="${SANDBOX}/curl-args.log"
+: > "$argslog"
+out=$(CURL_CONFIG="$curlcfg" CURL_ARGS_LOG="$argslog" sandbox_run '
+	mkdir -p /root/.ssh
+	fetch_authorized_keys "https://example.com/keys" "/root/.ssh/authorized_keys" "root:root" > /dev/null 2>&1
+	assert_eq 1 "$?" "failing key transport rejected"
+	fetch_preset_configuration "https://example.com/preset" > /dev/null 2>&1
+	assert_eq 1 "$?" "failing preset transport rejected"
+	assert_eq "2" "$(grep -cx -- "--proto-redir" "$CURL_ARGS_LOG")" "both downloads pin redirects to https"
+	assert_eq "2" "$(grep -cx "=https" "$CURL_ARGS_LOG")" "https is the only redirect protocol"
+	assert_eq "2" "$(grep -cx -- "-o" "$CURL_ARGS_LOG")" "both downloads stage through a curl output file"
+	sandbox_result
+')
+report "downloads pin redirects to https and stage their output" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
 # --- authorized keys --------------------------------------------------------
 out=$(sandbox_run '

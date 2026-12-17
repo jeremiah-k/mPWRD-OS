@@ -170,7 +170,11 @@ fetch_authorized_keys() {
 	# Download an authorized_keys file over an authenticated transport with
 	# bounded connect, transfer and total retry time; validate the body as
 	# SSH public keys; install atomically with the requested ownership.
-	# Returns 1 without touching the destination on any failure.
+	# Returns 1 without touching the destination on any failure. The body
+	# goes to the staged file through curl's own output handling so a
+	# retried download truncates it instead of appending, and redirects
+	# may only land on https (curl's default redirect set includes plain
+	# http, and the body is installed as trusted key material).
 	local url=${1-} dest=${2-} owner=${3-} tmp
 	case "${url}" in
 		https://*) ;;
@@ -179,7 +183,8 @@ fetch_authorized_keys() {
 	esac
 	tmp=$(mktemp "${dest}.tmp.XXXXXXXX") || return 1
 	if ! curl --fail --silent --show-error --location --retry 2 --retry-max-time 60 \
-		--connect-timeout 3 --max-time 30 "${url}" > "${tmp}"; then
+		--connect-timeout 3 --max-time 30 --proto-redir =https \
+		-o "${tmp}" "${url}"; then
 		rm -f -- "${tmp}"
 		return 1
 	fi
@@ -197,7 +202,10 @@ fetch_preset_configuration() {
 	# Replace /root/.not_logged_in_yet with a remote preset. The transport
 	# must be authenticated (https), the download bounded, and the body
 	# line-ending-normalized and syntax-checked before it is installed or
-	# sourced as root.
+	# sourced as root. The body goes to the staged file through curl's own
+	# output handling so a retried download truncates it instead of
+	# appending, and redirects may only land on https: a redirect to plain
+	# http would source unauthenticated content as root.
 	local url=${1-} tmp
 	case "${url}" in
 		https://*) ;;
@@ -206,7 +214,8 @@ fetch_preset_configuration() {
 	esac
 	tmp=$(mktemp "/root/.not_logged_in_yet.tmp.XXXXXXXX") || return 1
 	if ! curl --fail --silent --show-error --location --retry 2 --retry-max-time 60 \
-		--connect-timeout 3 --max-time 30 "${url}" > "${tmp}"; then
+		--connect-timeout 3 --max-time 30 --proto-redir =https \
+		-o "${tmp}" "${url}"; then
 		rm -f -- "${tmp}"
 		return 1
 	fi
