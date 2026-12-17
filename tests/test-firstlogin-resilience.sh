@@ -49,6 +49,7 @@ mkdir -p "$SHIM"
 # The helpers stage downloads with curl -o, so the shim redirects the
 # config's output into the -o target the way a real curl would on retry.
 shim curl '#!/bin/sh
+printf "curl %s\n" "$*" >> "$SHIMLOG"
 out=""
 prev=""
 for a in "$@"; do
@@ -432,31 +433,55 @@ out=$(CURL_CONFIG="$curlcfg" CURL_ARGS_LOG="$argslog" sandbox_run '
 report "downloads pin redirects to https and stage their output" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
 # --- authorized keys --------------------------------------------------------
+# A real Ed25519 public key: the fixture survives ssh-keygen's parse, which
+# the truncated blobs a token-only scan accepted would not.
+key_fixture='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGweYJI7owxEvWU/jFJpxq3GHhggF5rtr8LPEpwVrry+ test@example'
 out=$(sandbox_run '
 	fetch_authorized_keys "http://example.com/keys" "/root/.ssh/authorized_keys" "root:root" > /dev/null 2>&1
 	assert_eq 1 "$?" "plain http key URL rejected"
 	assert_no_file "/root/.ssh/authorized_keys" "no keys written over http"
+	assert_eq "" "$(cat "$SHIMLOG")" "rejected URL never reaches curl"
+	mkdir -p /root/.ssh
+	printf "%s preexisting\n" "${KEY_FIXTURE}" > /root/.ssh/authorized_keys
 	fetch_authorized_keys "https://example.com/keys" "/root/.ssh/authorized_keys" "root:root" > /dev/null 2>&1
 	assert_eq 1 "$?" "failing transport rejected"
-	assert_no_file "/root/.ssh/authorized_keys" "destination untouched on failed download"
+	grep -q "^curl " "$SHIMLOG"
+	assert_eq 0 "$?" "download attempted before the transport failed"
+	grep -q "preexisting" /root/.ssh/authorized_keys
+	assert_eq 0 "$?" "destination untouched on failed download"
+	assert_eq "1" "$(wc -l < /root/.ssh/authorized_keys)" "destination kept exactly its old record"
 	sandbox_result
 ')
 report "key fetch requires https and bounded transport" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
-for body in '404: Not Found' '<html><body>login</body></html>' ''; do
+for body in \
+	'404: Not Found' \
+	'<html><body>login</body></html>' \
+	'' \
+	'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@example' \
+	'ssh-fake AAAAC3NzaC1lZDI1NTE5AAAAIGweYJI7owxEvWU/jFJpxq3GHhggF5rtr8LPEpwVrry+ test@example' \
+	'ssh-ed25519 not!base64!' \
+	'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGweYJI7owxEvWU/jFJpxq3GHhggF5rtr8LPEpwVrry+ test@example\nNOT-A-KEY' \
+; do
 	curlcfg="${SANDBOX}/curl-keys-bad.cfg"
-	printf 'printf %%s "%s"\nexit 0\n' "$body" > "$curlcfg"
-	out=$(CURL_CONFIG="$curlcfg" sandbox_run '
+	printf 'printf %%b "%s"\nexit 0\n' "$body" > "$curlcfg"
+	out=$(CURL_CONFIG="$curlcfg" KEY_FIXTURE="$key_fixture" sandbox_run '
+		mkdir -p /root/.ssh
+		printf "%s preexisting\n" "${KEY_FIXTURE}" > /root/.ssh/authorized_keys
 		fetch_authorized_keys "https://example.com/keys" "/root/.ssh/authorized_keys" "root:root" > /dev/null 2>&1
 		assert_eq 1 "$?" "non-key body rejected"
-		assert_no_file "/root/.ssh/authorized_keys" "error body never replaces keys"
+		grep -q "^curl " "$SHIMLOG"
+		assert_eq 0 "$?" "download ran before the body was rejected"
+		assert_eq "1" "$(wc -l < /root/.ssh/authorized_keys)" "rejected body leaves one record"
+		grep -q "preexisting" /root/.ssh/authorized_keys
+		assert_eq 0 "$?" "rejected body never replaces keys"
 		sandbox_result
 	')
-	report "key fetch rejects error body (${body:-empty})" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+	report "key fetch rejects non-key body (${body:0:24})" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 done
 
 curlcfg="${SANDBOX}/curl-keys-good.cfg"
-printf 'printf "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI test@example\\n"\nexit 0\n' > "$curlcfg"
+printf 'printf "%%b" "# a comment\\n\\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGweYJI7owxEvWU/jFJpxq3GHhggF5rtr8LPEpwVrry+ test@example\\n\\n"\nexit 0\n' > "$curlcfg"
 out=$(CURL_CONFIG="$curlcfg" sandbox_run '
 	mkdir -p /root/.ssh
 	fetch_authorized_keys "https://example.com/keys" "/root/.ssh/authorized_keys" "root:root" > /dev/null 2>&1

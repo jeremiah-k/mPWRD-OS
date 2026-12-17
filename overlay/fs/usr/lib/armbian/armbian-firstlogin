@@ -166,6 +166,47 @@ replace_netplan_file() {
 	return 0
 }
 
+valid_key_record() {
+	# One authorized_keys record: a known key type followed by a
+	# well-formed base64 blob and an optional comment. Records with
+	# per-key options are not accepted. ssh-keygen decodes and parses the
+	# blob when it is available; without it, the base64 shape and padding
+	# are still enforced, so neither garbage nor a truncated blob passes.
+	local record=${1-} ktype blob ktmp st
+	read -r ktype blob _ <<< "${record}"
+	case "${ktype}" in
+		ssh-rsa|ssh-dss|ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com) ;;
+		*) return 1 ;;
+	esac
+	[[ "${blob}" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || return 1
+	(( ${#blob} % 4 == 0 )) || return 1
+	if command -v ssh-keygen > /dev/null 2>&1; then
+		ktmp=$(mktemp) || return 1
+		printf '%s %s\n' "${ktype}" "${blob}" > "${ktmp}"
+		ssh-keygen -lf "${ktmp}" > /dev/null 2>&1
+		st=$?
+		rm -f -- "${ktmp}"
+		return "${st}"
+	fi
+	return 0
+}
+
+validate_authorized_keys() {
+	# Every non-comment record must be a well-formed OpenSSH public key
+	# and at least one record must be present: one garbage line must not
+	# replace an authorized_keys file.
+	local record found=0
+	# read without a trailing newline still fills the variable, so the
+	# last record of a body that does not end in one is validated too.
+	while IFS= read -r record || [[ -n "${record}" ]]; do
+		[[ -z "${record//[[:space:]]/}" ]] && continue
+		[[ "${record}" == "#"* ]] && continue
+		valid_key_record "${record}" || return 1
+		found=1
+	done < "${1}"
+	[[ "${found}" == 1 ]]
+}
+
 fetch_authorized_keys() {
 	# Download an authorized_keys file over an authenticated transport with
 	# bounded connect, transfer and total retry time; validate the body as
@@ -189,7 +230,7 @@ fetch_authorized_keys() {
 		return 1
 	fi
 	sed -i $'s/\r$//' "${tmp}"
-	if ! grep -Eq '(^|[[:space:]])(ssh-(rsa|dss|ed25519)|ecdsa-sha2-nistp(256|384|521)|sk-(ssh-ed25519|ecdsa-sha2-nistp(256|384))@openssh\.com)([[:space:]]|$)' "${tmp}"; then
+	if ! validate_authorized_keys "${tmp}"; then
 		echo "Error: download from '${url}' does not look like SSH public keys" >&2
 		rm -f -- "${tmp}"
 		return 1
