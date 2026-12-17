@@ -1085,12 +1085,20 @@ add_user() {
 		if ! id "$RealUserName" > /dev/null 2>&1; then
 			# Record the intended account before creating it: an interruption
 			# between useradd and the end of setup must resume as recovery,
-			# not as a collision with an unknown account.
+			# not as a collision with an unknown account. The record is
+			# staged with a fresh name and installed atomically before
+			# useradd runs -- a plain printf can lose the record to a power
+			# cut while the account row it precedes persists, and the next
+			# run would then refuse the account it created.
 			mkdir -p "${MPWRD_STATE_DIR}" || return 1
-			printf '%s\n' "${RealUserName}" > "${FIRSTLOGIN_USER_RECORD}" || return 1
-			chown root:root "${FIRSTLOGIN_USER_RECORD}" 2> /dev/null
-			chmod 0644 "${FIRSTLOGIN_USER_RECORD}" 2> /dev/null
-			break
+			local record_tmp
+			record_tmp=$(mktemp "${FIRSTLOGIN_USER_RECORD}.tmp.XXXXXXXX") || return 1
+			if printf '%s\n' "${RealUserName}" > "${record_tmp}" \
+				&& atomic_write "${record_tmp}" "${FIRSTLOGIN_USER_RECORD}" 644 root:root; then
+				break
+			fi
+			rm -f -- "${record_tmp}"
+			return 1
 		else
 			# Existing account without a matching recovery record: never
 			# modify it. This covers root, system users, and accounts that

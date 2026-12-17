@@ -725,6 +725,8 @@ out=$(sandbox_run '
 	grep -q "passwd alice" "$SHIMLOG"
 	assert_eq 0 "$?" "preset password applied"
 	assert_eq "alice" "$(head -n 1 /var/lib/mpwrd/firstlogin-user)" "recovery record written"
+	assert_eq "644" "$(stat -c %a /var/lib/mpwrd/firstlogin-user)" "recovery record installed 0644"
+	assert_eq "" "$(find /var/lib/mpwrd -name "*.tmp.*")" "no staging file left beside the record"
 	assert_file /home/alice/.profile "home created"
 	sandbox_result
 ')
