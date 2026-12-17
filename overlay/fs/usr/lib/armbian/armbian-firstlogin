@@ -264,18 +264,23 @@ do_firstrun_automated_network_configuration()
 
 		# Obtain backward configuration compatibility
 		PRESET_NET_STATIC_DNS=${PRESET_NET_STATIC_DNS// /,}
-		if [[ "${PRESET_NET_USE_STATIC}" == 1 ]]; then
-			local cidr
-			if ! cidr=$(mask2cidr "${PRESET_NET_STATIC_MASK:-}"); then
-				echo "Error: preset netmask '${PRESET_NET_STATIC_MASK:-}' is invalid; keeping the previous network configuration." >&2
-				return 1
-			fi
-			PRESET_NET_STATIC_MASK=$cidr
-		fi
 
 		#-----------------------------------------------------------------------------
 		# Set Network
 		if [[ $PRESET_NET_CHANGE_DEFAULTS == 1 ]]; then
+
+			# A preset can carry static settings without asking first login
+			# to apply them (CHANGE_DEFAULTS=0); the mask is validated only
+			# on the path that writes Netplan, so an unused static value
+			# cannot stop the whole procedure.
+			if [[ "${PRESET_NET_USE_STATIC}" == 1 ]]; then
+				local cidr
+				if ! cidr=$(mask2cidr "${PRESET_NET_STATIC_MASK:-}"); then
+					echo "Error: preset netmask '${PRESET_NET_STATIC_MASK:-}' is invalid; keeping the previous network configuration." >&2
+					return 1
+				fi
+				PRESET_NET_STATIC_MASK=$cidr
+			fi
 
 			# - Get name of 1st available ethernet and wifi adapter
 			eth_index="$(ip link | awk -F: '$0 !~ "lo|vir|wl|^[^0-9]"{print $2;getline}' | sed 's/^[ \t]*//' | grep "^e" | head -1)"

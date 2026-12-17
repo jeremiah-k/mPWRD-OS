@@ -457,6 +457,15 @@ out=$(sandbox_run '
 	sandbox_result
 ')
 report "preset network stops on invalid netmask" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+out=$(sandbox_run '
+	preset_net_setup "PRESET_NET_CHANGE_DEFAULTS=0\nPRESET_NET_USE_STATIC=1\nPRESET_NET_STATIC_IP=192.168.1.10\n"
+	do_firstrun_automated_network_configuration > /dev/null 2>&1
+	assert_eq 0 "$?" "static settings the preset does not apply do not stop setup"
+	assert_file /etc/netplan/10-dhcp-all-interfaces.yaml "default dhcp config intact"
+	assert_eq "" "$(cat "$SHIMLOG")" "netplan never invoked"
+	sandbox_result
+')
+report "unused static preset values never stop the network step" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
 out=$(sandbox_run '
 	preset_net_setup "PRESET_NET_CHANGE_DEFAULTS=1\nPRESET_NET_USE_STATIC=1\nPRESET_NET_STATIC_IP=192.168.1.10\nPRESET_NET_STATIC_MASK=255.255.255.0\nPRESET_NET_WIFI_ENABLED=1\nPRESET_NET_WIFI_SSID=lab\n"
