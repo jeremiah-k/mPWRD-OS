@@ -673,11 +673,17 @@ set_timezone_and_locales() {
 							# itself stays whole, commas included.
 							if [[ "${input}" =~ ^[0-9]+$ ]] && (( input >= 1 && input <= ${#SSID_LIST[@]} )); then break; fi
 						done
-						# get password
+						# get password; the passphrase is secret input and is
+						# read with echo disabled like every other password
+						# prompt on this flow (the interrupt handler restores
+						# the terminal when the read is interrupted)
 						while [[ -n "${input}" ]] ; do
 							SSID="${SSID_LIST[$((input - 1))]}"
 							echo ""
+							stty -echo 2> /dev/null
 							read -r -p "Enter a password for ${SSID}: " password
+							stty echo 2> /dev/null
+							echo ""
 							break
 						done
 
