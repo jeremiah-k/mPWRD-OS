@@ -556,7 +556,12 @@ set_shell() {
 	fi
 
 	SHELL_PATH=$(grep "/$USER_SHELL$" /etc/shells | tail -1)
-	chsh -s "$(grep -iF "/$USER_SHELL" /etc/shells | tail -1)"
+	# chsh must receive the same path written for future users below: a
+	# substring match here resolved USER_SHELL=bash to /bin/bash-static
+	# while SHELL_PATH kept /bin/bash, leaving root and the new account on
+	# different shells. A failed chsh fails the step like every other
+	# shell change here.
+	chsh -s "${SHELL_PATH}" || return 1
 
 	# Change shell for future users. useradd reads /etc/default/useradd;
 	# /etc/adduser.conf is optional, so guard that edit.

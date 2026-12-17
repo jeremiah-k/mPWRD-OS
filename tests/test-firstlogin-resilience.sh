@@ -714,6 +714,16 @@ out=$(sandbox_run '
 	sandbox_result
 ')
 report "shell menu accepts every displayed choice" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+out=$(sandbox_run '
+	set_shell < <(printf "1\n") > /dev/null 2>&1
+	assert_eq 0 "$?" "set_shell succeeds"
+	assert_eq "bash" "$USER_SHELL" "first displayed choice accepted"
+	grep -Fx "chsh -s /bin/bash" "$SHIMLOG"
+	assert_eq 0 "$?" "chsh received the full-match shell path"
+	assert_eq "0" "$(grep -c "chsh -s /bin/bash-static" "$SHIMLOG")" "substring shell matches are never picked"
+	sandbox_result
+')
+report "chsh receives the same shell path written for users" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
 # --- account recovery -------------------------------------------------------
 out=$(sandbox_run '
