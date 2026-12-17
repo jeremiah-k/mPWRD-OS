@@ -284,6 +284,12 @@ out=$(sandbox_run '
 	assert_eq 1 "$?" "interior-zero mask rejected"
 	mask2cidr 0.255.0.0 > /dev/null 2>&1
 	assert_eq 1 "$?" "bits after zero octet rejected"
+	mask2cidr 255.128.128.0 > /dev/null 2>&1
+	assert_eq 1 "$?" "bits set after a partial octet rejected"
+	mask2cidr 128.255.0.0 > /dev/null 2>&1
+	assert_eq 1 "$?" "full octet after a partial octet rejected"
+	assert_eq "9" "$(mask2cidr 255.128.0.0)" "single partial octet converts"
+	assert_eq "1" "$(mask2cidr 128.0.0.0)" "leading partial octet converts"
 	sandbox_result
 ')
 report "mask2cidr status and output handling" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
