@@ -119,12 +119,60 @@ yaml_quote() {
 	printf '"%s"' "$s"
 }
 
+# Network change an interrupt or a later failure must roll back: the
+# replaced Netplan file, the backup holding its previous content (empty
+# when the file is new and must be removed), and a legacy default file
+# with its own backup.
+NETPLAN_ROLLBACK_TARGET=""
+NETPLAN_ROLLBACK_BACKUP=""
+NETPLAN_ROLLBACK_LEGACY=""
+NETPLAN_ROLLBACK_LEGACY_BACKUP=""
+
+register_netplan_rollback() { # target backup [legacy_target legacy_backup]
+	NETPLAN_ROLLBACK_TARGET=${1-}
+	NETPLAN_ROLLBACK_BACKUP=${2-}
+	NETPLAN_ROLLBACK_LEGACY=${3-}
+	NETPLAN_ROLLBACK_LEGACY_BACKUP=${4-}
+}
+
+clear_netplan_rollback() {
+	NETPLAN_ROLLBACK_TARGET=""
+	NETPLAN_ROLLBACK_BACKUP=""
+	NETPLAN_ROLLBACK_LEGACY=""
+	NETPLAN_ROLLBACK_LEGACY_BACKUP=""
+}
+
+rollback_netplan_change() {
+	# Restore the previous Netplan state: the candidate is replaced by its
+	# backup (or removed when there was none), a removed legacy default is
+	# put back, and the restored configuration is applied. Safe to call
+	# with nothing registered. A restore that cannot be written keeps the
+	# backup file instead of destroying the last copy of the working
+	# configuration.
+	[[ -z "${NETPLAN_ROLLBACK_TARGET}" ]] && return 0
+	if [[ -n "${NETPLAN_ROLLBACK_BACKUP}" && -f "${NETPLAN_ROLLBACK_BACKUP}" ]]; then
+		atomic_write "${NETPLAN_ROLLBACK_BACKUP}" "${NETPLAN_ROLLBACK_TARGET}" 600 || rm -f -- "${NETPLAN_ROLLBACK_TARGET}"
+	else
+		rm -f -- "${NETPLAN_ROLLBACK_TARGET}"
+	fi
+	if [[ -n "${NETPLAN_ROLLBACK_LEGACY}" && -f "${NETPLAN_ROLLBACK_LEGACY_BACKUP}" ]]; then
+		atomic_write "${NETPLAN_ROLLBACK_LEGACY_BACKUP}" "${NETPLAN_ROLLBACK_LEGACY}" 600 \
+			|| echo "Error: restoring ${NETPLAN_ROLLBACK_LEGACY} failed; check /etc/netplan by hand." >&2
+	fi
+	netplan apply || echo "Error: netplan apply failed while restoring the previous network configuration." >&2
+	clear_netplan_rollback
+}
+
 replace_netplan_file() {
 	# Replace a Netplan file atomically. The staged copy is created 0600 so
 	# Wi-Fi secrets are never world-readable, `netplan apply` must succeed
-	# (--timeout is a `netplan try` option, not an `apply` option), and a
-	# failed apply restores the previous file -- including the default DHCP
-	# configuration that the Ethernet preset replaces -- before returning.
+	# (--timeout is a `netplan try` option, not an `apply` option), and
+	# every failure after the first state change routes through
+	# rollback_netplan_change, which restores the previous file -- including
+	# the default DHCP configuration that the Ethernet preset replaces --
+	# before returning. The candidate is fully written before the legacy
+	# default is removed, so a failed write never deletes the working
+	# configuration.
 	local target=${1-} content=${2-} legacy_remove=${3-} backup="" legacy_backup="" tmp
 	if [[ -f "${target}" ]]; then
 		backup="${target}.firstlogin-backup.$$"
@@ -134,35 +182,42 @@ replace_netplan_file() {
 		legacy_backup="${legacy_remove}.firstlogin-backup.$$"
 		cp -p -- "${legacy_remove}" "${legacy_backup}" \
 			|| { [[ -n "${backup}" ]] && rm -f -- "${backup}"; return 1; }
-		rm -f -- "${legacy_remove}"
 	fi
-	tmp=$(mktemp "${target}.tmp.XXXXXXXX") || { [[ -n "${backup}" ]] && rm -f -- "${backup}"; return 1; }
+	register_netplan_rollback "${target}" "${backup}" "${legacy_remove}" "${legacy_backup}"
+	tmp=$(mktemp "${target}.tmp.XXXXXXXX") || {
+		clear_netplan_rollback
+		[[ -n "${backup}" ]] && rm -f -- "${backup}"
+		[[ -n "${legacy_backup}" ]] && rm -f -- "${legacy_backup}"
+		return 1
+	}
 	if ! printf '%s\n' "${content}" > "${tmp}"; then
 		rm -f -- "${tmp}"
+		clear_netplan_rollback
 		[[ -n "${backup}" ]] && rm -f -- "${backup}"
+		[[ -n "${legacy_backup}" ]] && rm -f -- "${legacy_backup}"
 		return 1
 	fi
 	if ! atomic_write "${tmp}" "${target}" 600; then
+		# atomic_write can fail after the rename (the sync on the installed
+		# file reports an error), so the candidate may be live even though
+		# this reports failure: the same rollback path a failed apply takes
+		# puts the previous configuration back.
 		rm -f -- "${tmp}"
-		[[ -n "${backup}" ]] && rm -f -- "${backup}"
+		rollback_netplan_change
 		return 1
+	fi
+	# The legacy default is only removed once the replacement is in place.
+	if [[ -n "${legacy_remove}" && -f "${legacy_remove}" ]]; then
+		rm -f -- "${legacy_remove}"
 	fi
 	if ! netplan apply; then
 		echo "Error: netplan apply failed; restoring the previous network configuration." >&2
-		if [[ -n "${backup}" ]]; then
-			atomic_write "${backup}" "${target}" 600 || rm -f -- "${target}"
-		else
-			rm -f -- "${target}"
-		fi
-		# Restore the removed default configuration file as well.
-		if [[ -n "${legacy_backup}" ]]; then
-			atomic_write "${legacy_backup}" "${legacy_remove}" 600 \
-				|| echo "Error: restoring ${legacy_remove} failed; check /etc/netplan by hand." >&2
-		fi
-		netplan apply || echo "Error: restoring the previous configuration failed too; check /etc/netplan by hand." >&2
+		rollback_netplan_change
 		return 1
 	fi
+	clear_netplan_rollback
 	[[ -n "${backup}" ]] && rm -f -- "${backup}"
+	[[ -n "${legacy_backup}" ]] && rm -f -- "${legacy_backup}"
 	return 0
 }
 

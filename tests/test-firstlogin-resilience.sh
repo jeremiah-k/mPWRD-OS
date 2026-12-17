@@ -604,12 +604,38 @@ out=$(IP_LINK_OUTPUT='2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    l
 	assert_eq "600" "$(stat -c %a /etc/netplan/30-ethernets-static.yaml)" "netplan file 0600"
 	grep -q "192.168.1.10/24" /etc/netplan/30-ethernets-static.yaml
 	assert_eq 0 "$?" "static address uses converted CIDR"
-	grep -q "netplan apply" "$SHIMLOG"
+	grep -Fx "netplan apply" "$SHIMLOG"
 	assert_eq 0 "$?" "netplan apply invoked without --timeout"
 	assert_no_file /etc/netplan/10-dhcp-all-interfaces.yaml "default dhcp removed after apply succeeded"
 	sandbox_result
 ')
 report "ethernet preset applies replacement before removing default" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+
+out=$(IP_LINK_OUTPUT='2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    link/ether 02:00:00:00:00:00 brd ff:ff:ff:ff:ff:ff' sandbox_run '
+	preset_net_setup "PRESET_NET_CHANGE_DEFAULTS=1\nPRESET_NET_USE_STATIC=1\nPRESET_NET_STATIC_IP=192.168.1.10\nPRESET_NET_STATIC_MASK=255.255.255.0\nPRESET_NET_ETHERNET_ENABLED=1\n"
+	# Fail only the first atomic_write (the candidate staging) and let the
+	# rollback restores use the real one: a failed write must leave the
+	# default DHCP file and its backup intact, with no candidate or
+	# staging file left behind.
+	AW_ORIG=$(declare -f atomic_write | sed "1s/^.*$/aw_real()/")
+	eval "$AW_ORIG"
+	touch /etc/netplan/.stage-fail
+	atomic_write() {
+		if [[ -f /etc/netplan/.stage-fail ]]; then
+			rm -f /etc/netplan/.stage-fail
+			return 1
+		fi
+		aw_real "$@"
+	}
+	do_firstrun_automated_network_configuration > /dev/null 2>&1
+	assert_eq 1 "$?" "failed staging fails the network step"
+	assert_file /etc/netplan/10-dhcp-all-interfaces.yaml "default dhcp config intact after failed staging"
+	assert_no_file "/etc/netplan/30-ethernets-static.yaml" "candidate absent after failed staging"
+	assert_eq "" "$(find /etc/netplan -name "*.firstlogin-backup.*" -o -name "*.tmp.*")" "no backup or staging leftovers"
+	assert_eq "1" "$(grep -c "netplan apply" "$SHIMLOG")" "restored configuration reapplied once"
+	sandbox_result
+')
+report "failed staging keeps the default configuration intact" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
 out=$(IP_LINK_OUTPUT='2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    link/ether 02:00:00:00:00:00 brd ff:ff:ff:ff:ff:ff' sandbox_run '
 	export NETPLAN_STATUS=1
@@ -618,7 +644,7 @@ out=$(IP_LINK_OUTPUT='2: eth0: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500\n    l
 	assert_eq 1 "$?" "failed netplan apply fails the step"
 	assert_no_file "/etc/netplan/30-ethernets-static.yaml" "candidate removed after failed apply"
 	assert_file /etc/netplan/10-dhcp-all-interfaces.yaml "default dhcp config restored"
-	assert_eq "2" "$(grep -c "netplan apply" "$SHIMLOG")" "apply attempted, then restore reapplied"
+	assert_eq "2" "$(grep -Fc "netplan apply" "$SHIMLOG")" "apply attempted, then restore reapplied"
 	sandbox_result
 ')
 report "failed apply restores the previous network configuration" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
