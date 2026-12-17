@@ -1011,13 +1011,36 @@ add_profile_sync_settings() {
 	systemctl --user start psd.service > /dev/null 2>&1
 }
 
+mark_home_complete() {
+	# Durable completion record for the skeleton copy of a home: useradd
+	# --create-home creates the user-owned directory before copying the
+	# skeleton, so ownership alone cannot tell an interrupted copy from a
+	# finished one.
+	local user=$1
+	local complete="${MPWRD_STATE_DIR}/firstlogin-home-${user}"
+	local tmp
+	[[ -d "${MPWRD_STATE_DIR}" ]] || mkdir -p "${MPWRD_STATE_DIR}" || return 1
+	tmp=$(mktemp "${MPWRD_STATE_DIR}/firstlogin-home-${user}.tmp.XXXXXXXX") || return 1
+	if printf '%s\n' "${user}" > "${tmp}" \
+		&& atomic_write "${tmp}" "${complete}" 644 root:root; then
+		return 0
+	fi
+	rm -f -- "${tmp}"
+	return 1
+}
+
 repair_home_if_incomplete() {
 	# A prior run can stop between account creation and a complete, user-
-	# owned home. Retry the skeleton copy and ownership repair whenever the
-	# directory is missing or not owned by the user; report success only
-	# after both operations succeeded.
-	local user=$1
+	# owned home. A directory that is missing or not owned by the user
+	# gets the full skeleton copy and ownership repair; a user-owned
+	# directory without a completion record may be an interrupted
+	# useradd --create-home, so its missing skeleton entries are copied
+	# without clobbering anything already there. The record is written
+	# only after the home is complete, and success is reported only after
+	# every operation succeeded.
+	local user=$1 entry
 	local home="/home/${user}"
+	local complete="${MPWRD_STATE_DIR}/firstlogin-home-${user}"
 	if [[ ! -d "${home}" ]]; then
 		mkdir -p -- "${home}" || return 1
 	fi
@@ -1025,7 +1048,16 @@ repair_home_if_incomplete() {
 		cp -r /etc/skel/. "${home}/" 2> /dev/null || return 1
 		chown -R "${user}:${user}" "${home}" || return 1
 		echo -e "Repaired missing or incomplete home directory for \e[0;92m${user}\e[0m."
+	elif [[ ! -f "${complete}" ]]; then
+		for entry in /etc/skel/.[!.]* /etc/skel/..?* /etc/skel/*; do
+			[[ -e "${entry}" ]] || continue
+			if [[ ! -e "${home}/${entry##*/}" ]]; then
+				cp -r -- "${entry}" "${home}/" 2> /dev/null || return 1
+			fi
+		done
 	fi
+	[[ -f "${complete}" ]] && return 0
+	mark_home_complete "${user}" || return 1
 	return 0
 }
 
@@ -1160,6 +1192,10 @@ add_user() {
 				useradd --create-home --home-dir /home/"$RealUserName" --shell "$SHELL_PATH" \
 					--comment "$RealName" --user-group "$RealUserName" \
 					|| { id "$RealUserName" > /dev/null 2>&1 || rm -f -- "${FIRSTLOGIN_USER_RECORD}"; return 1; }
+				# useradd already copied the skeleton: record completion so a
+				# later recovery can tell an interrupted copy from a finished
+				# home.
+				mark_home_complete "${RealUserName}" || return 1
 			elif ! repair_home_if_incomplete "$RealUserName"; then
 				return 1
 			fi

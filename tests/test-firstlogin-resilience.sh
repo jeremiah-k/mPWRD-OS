@@ -754,6 +754,35 @@ out=$(sandbox_run '
 	sandbox_result
 ')
 report "add_user resumes recorded account and repairs home" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+out=$(sandbox_run '
+	printf "root:x:0:0:root:/root:/bin/bash\nbob:x:1001:1001:Bob,,,:/home/bob:/bin/bash\n" > /etc/passwd
+	mkdir -p /var/lib/mpwrd
+	printf "bob\n" > /var/lib/mpwrd/firstlogin-user
+	mkdir -p /home/bob
+	printf "custom\n" > /home/bob/.bashrc
+	: > /root/.not_logged_in_yet
+	# A single-map namespace owns every file as root and cannot chown, so
+	# fake the user-owned home an interrupted useradd --create-home leaves
+	# between creating the directory and copying the skeleton.
+	stat() {
+		if [[ "${2:-}" == "%U" && "${4:-}" == "/home/bob" ]]; then
+			printf "bob\n"
+		else
+			command stat "$@"
+		fi
+	}
+	PRESET_USER_NAME=bob
+	PRESET_USER_PASSWORD=pw12345
+	add_user < /dev/null > /dev/null 2>&1
+	assert_eq 0 "$?" "owned-but-empty home recovery succeeds"
+	assert_file /home/bob/.profile "missing skeleton entry copied"
+	assert_eq "custom" "$(cat /home/bob/.bashrc)" "existing user file not clobbered"
+	assert_eq "bob" "$(cat /var/lib/mpwrd/firstlogin-home-bob)" "completion record written"
+	grep -q "passwd bob" "$SHIMLOG"
+	assert_eq 0 "$?" "password reset on resume"
+	sandbox_result
+')
+report "add_user completes an interrupted skeleton copy" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
 out=$(sandbox_run '
 	: > /root/.not_logged_in_yet
