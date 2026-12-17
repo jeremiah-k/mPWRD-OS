@@ -127,6 +127,15 @@ exit 0'
 shim chsh '#!/bin/sh
 printf "chsh %s\n" "$*" >> "$SHIMLOG"
 exit 0'
+# Optional commands must resolve inside the sandbox on every host: with a
+# host psd or cracklib-check visible, add_user takes branches that depend
+# on files the sandbox does not provide, and the account cases pass on
+# some machines and fail on others.
+shim psd '#!/bin/sh
+exit 0'
+shim cracklib-check '#!/bin/sh
+cat > /dev/null
+printf "x: OK\n"'
 shim passwd '#!/bin/sh
 cat > /dev/null
 printf "passwd %s\n" "$*" >> "$SHIMLOG"
@@ -169,7 +178,7 @@ printf 'root:x:0:0:root:/root:/bin/bash\n' > /etc/passwd
 printf 'root:x:0:\n' > /etc/group
 printf '/bin/sh\n/bin/bash\n/bin/zsh\n/bin/bash-static\n/bin/dash\n' > /etc/shells
 printf 'BOARD_NAME=testboard\nVENDOR=mPWRD\nVERSION=1.0\n' > /etc/armbian-release
-mkdir -p /etc/skel /etc/default /etc/netplan /etc/ssh /etc/lightdm/lightdm.conf.d
+mkdir -p /etc/skel /etc/default /etc/netplan /etc/ssh /etc/lightdm/lightdm.conf.d /etc/sudoers.d
 printf 'SHELL=/bin/sh\n' > /etc/default/useradd
 printf '# en_US.UTF-8 UTF-8\n# de_DE.UTF-8 UTF-8\n' > /etc/locale.gen
 printf 'LANG=C.UTF-8\n' > /etc/default/locale
