@@ -650,7 +650,11 @@ set_timezone_and_locales() {
 				while [[ ${scanning} -lt 3 ]]; do
 					sleep 0.5
 					scanning=$(( scanning + 1 ))
-					readarray -t SSID_LIST < <(iw dev ${WIFI_DEVICE} scan 2> /dev/null | grep -E 'SSID' | sed 's/^[ \t]*//' | sed 's/"//g' | sed 's/SSID: //' | sed '/^$/d' | sort | uniq)
+					# iw prints SSIDs raw: strip only the SSID: prefix and keep
+					# every byte of the name, quotes included, so an SSID with
+					# quotation marks survives into yaml_quote unharmed instead
+					# of being mangled before it reaches the Netplan file.
+					readarray -t SSID_LIST < <(iw dev ${WIFI_DEVICE} scan 2> /dev/null | grep -E 'SSID' | sed 's/^[ \t]*//' | sed 's/^SSID: //' | sed '/^$/d' | sort | uniq)
 					if [[ ${#SSID_LIST[@]} -gt 0 ]]; then broken=0; break; fi
 				done
 				# wifi can also fail
