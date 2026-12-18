@@ -76,6 +76,21 @@ exit "${LOCALEGEN_STATUS:-0}"'
 shim netplan '#!/bin/sh
 printf "netplan %s\n" "$*" >> "$SHIMLOG"
 exit "${NETPLAN_STATUS:-0}"'
+# mktemp passthrough with a failure trigger for Wi-Fi wizard staging: the
+# Nth staging call for the wizard's candidate file fails, simulating an
+# unwritable staging directory on a later attempt. WIFI_MKTEMP_FAIL_AT=0
+# (the default) never triggers.
+shim mktemp '#!/bin/sh
+case "${1:-}" in
+	/etc/netplan/30-wifis-dhcp.yaml.tmp.*)
+		mkdir -p /var/lib/mpwrd 2>/dev/null
+		n=$(cat /var/lib/mpwrd/.wifi-mktemp-count 2>/dev/null || echo 0)
+		n=$((n + 1))
+		printf "%s" "$n" > /var/lib/mpwrd/.wifi-mktemp-count
+		[ "${WIFI_MKTEMP_FAIL_AT:-0}" -gt 0 ] && [ "$n" -ge "$WIFI_MKTEMP_FAIL_AT" ] && exit 1
+		;;
+esac
+exec /usr/bin/mktemp "$@"'
 shim ip '#!/bin/sh
 case "$*" in
 	link\ set*) exit 0 ;;
@@ -303,6 +318,34 @@ out=$(sandbox_run '
 ')
 report "interrupt rolls back the active network change" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
+# A restore whose install reports failure must not consume the only copy
+# of the working configuration: the restore is staged, so a failed sync
+# leaves the backup in place even when the rename already happened.
+out=$(sandbox_run '
+	printf "candidate\n" > /etc/netplan/30-wifis-dhcp.yaml
+	printf "previous\n" > /etc/netplan/30-wifis-dhcp.yaml.firstlogin-backup.42
+	register_netplan_rollback "/etc/netplan/30-wifis-dhcp.yaml" "/etc/netplan/30-wifis-dhcp.yaml.firstlogin-backup.42" "" ""
+	AW_ORIG=$(declare -f atomic_write | sed "1s/^.*$/aw_real()/")
+	eval "$AW_ORIG"
+	atomic_write() {
+		local rc
+		aw_real "$@"
+		rc=$?
+		# The rename succeeded; the durability step reports failure.
+		if [[ "${2:-}" == "/etc/netplan/30-wifis-dhcp.yaml" ]]; then
+			return 1
+		fi
+		return "$rc"
+	}
+	rollback_netplan_change
+	assert_eq "previous" "$(cat /etc/netplan/30-wifis-dhcp.yaml)" "restore renamed the backup into place despite the reported failure"
+	assert_file "/etc/netplan/30-wifis-dhcp.yaml.firstlogin-backup.42" "backup survives a restore that reported failure"
+	grep -q "netplan apply" "$SHIMLOG"
+	assert_eq 0 "$?" "restored configuration reapplied"
+	sandbox_result
+')
+report "failed restore keeps the backup and the restored file" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+
 # --- netmask conversion -----------------------------------------------------
 out=$(sandbox_run '
 	assert_eq "24" "$(mask2cidr 255.255.255.0)" "valid mask converts"
@@ -473,6 +516,7 @@ out=$(CURL_CONFIG="$curlcfg" CURL_ARGS_LOG="$argslog" sandbox_run '
 	assert_eq "2" "$(grep -cx -- "--proto-redir" "$CURL_ARGS_LOG")" "both downloads pin redirects to https"
 	assert_eq "2" "$(grep -cx "=https" "$CURL_ARGS_LOG")" "https is the only redirect protocol"
 	assert_eq "2" "$(grep -cx -- "-o" "$CURL_ARGS_LOG")" "both downloads stage through a curl output file"
+	assert_eq "2" "$(grep -cx -- "--disable" "$CURL_ARGS_LOG")" "both downloads ignore the curl default configuration"
 	sandbox_result
 ')
 report "downloads pin redirects to https and stage their output" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
@@ -572,6 +616,26 @@ out=$(sandbox_run '
 	sandbox_result
 ')
 report "explicit presets configure timezone/locale and clear marker" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+
+# A compatibility symlink for the legacy locale path must survive the
+# update: the canonical file it points at is the one that is edited.
+out=$(sandbox_run '
+	mark_timezone_locale_pending
+	rm -f /etc/default/locale
+	printf "LANG=C.UTF-8\n" > /etc/locale.conf
+	ln -s /etc/locale.conf /etc/default/locale
+	PRESET_LOCALE=de_DE.UTF-8
+	PRESET_TIMEZONE=Etc/UTC
+	set_timezone_and_locales < /dev/null > /dev/null 2>&1
+	assert_eq 0 "$?" "preset path succeeds with the symlinked locale file"
+	[[ -L /etc/default/locale ]]
+	assert_eq 0 "$?" "compatibility symlink is preserved"
+	grep -q "LANG=de_DE.UTF-8" /etc/locale.conf
+	assert_eq 0 "$?" "canonical locale file updated through the link"
+	assert_no_file /var/lib/mpwrd/timezone-locale-pending "marker cleared on success"
+	sandbox_result
+')
+report "locale setup updates the canonical file behind a compatibility symlink" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
 out=$(sandbox_run '
 	mark_timezone_locale_pending
@@ -701,6 +765,44 @@ out=$(CURL_CONFIG="$curlcfg" IP_LINK_OUTPUT='2: eth0: <BROADCAST,MULTICAST,UP,LO
 	sandbox_result
 ')
 report "wifi preset stages secrets 0600 with quoted ssid" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+
+# --- wifi wizard staging failures --------------------------------------------
+# The geolocation endpoints answer per case: ipinfo stays empty so the
+# wizard branch runs, and the run returns before geolocation is consulted.
+wizardcfg="${SANDBOX}/curl-wizard.cfg"
+{
+	printf 'case "$*" in\n'
+	printf '\t*ipinfo.io*) exit 0 ;;\n'
+	printf '\t*ipwho.is*) exit 0 ;;\n'
+	printf 'esac\nexit 1\n'
+} > "$wizardcfg"
+# Attempt 1 installs an unproven candidate whose empty password skips the
+# link probes; attempt 2 fails to stage. The unproven candidate must not
+# survive the early return: the previous configuration (or nothing) is
+# restored and reapplied before the failure is reported.
+out=$(CURL_CONFIG="$wizardcfg" IW_DEV_OUTPUT='phy0\n\tInterface wlan0' IW_SCAN_OUTPUT='SSID: Lab\nSSID: East' WIFI_MKTEMP_FAIL_AT=2 sandbox_run '
+	set_timezone_and_locales < <(printf "y\n1\n\n1\n\n") > /dev/null 2>&1
+	assert_eq 1 "$?" "staging failure on the second attempt fails the wizard"
+	assert_no_file /etc/netplan/30-wifis-dhcp.yaml "unproven candidate removed on staging failure"
+	assert_eq "2" "$(grep -Fc "netplan apply" "$SHIMLOG")" "install and restore each applied once"
+	assert_eq "" "$(find /etc/netplan -name "*.tmp.*" -o -name "*.firstlogin-backup.*" -o -name "*.restore.*")" "no staging or backup leftovers"
+	sandbox_result
+')
+report "wizard staging failure removes the unproven candidate" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+
+# The same failure with a preset-installed file must put the preset's
+# configuration back instead of leaving the unproven candidate live.
+out=$(CURL_CONFIG="$wizardcfg" IW_DEV_OUTPUT='phy0\n\tInterface wlan0' IW_SCAN_OUTPUT='SSID: Lab\nSSID: East' WIFI_MKTEMP_FAIL_AT=2 sandbox_run '
+	printf "preset-wifi\n" > /etc/netplan/30-wifis-dhcp.yaml
+	set_timezone_and_locales < <(printf "y\n1\n\n1\n\n") > /dev/null 2>&1
+	assert_eq 1 "$?" "staging failure fails the wizard with a previous file"
+	assert_eq "preset-wifi" "$(cat /etc/netplan/30-wifis-dhcp.yaml)" "previous configuration restored"
+	assert_eq "" "$(find /etc/netplan -name "*.tmp.*" -o -name "*.firstlogin-backup.*" -o -name "*.restore.*")" "no staging or backup leftovers"
+	grep -q "netplan apply" "$SHIMLOG"
+	assert_eq 0 "$?" "restored configuration reapplied"
+	sandbox_result
+')
+report "wizard staging failure restores a preset wifi configuration" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
 
 # --- shell menu -------------------------------------------------------------
