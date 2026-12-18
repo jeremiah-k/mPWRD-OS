@@ -20,3 +20,35 @@ if [[ -z "$(find /etc/meshtasticd/config.d -mindepth 1 -maxdepth 1 2>/dev/null)"
     echo " Run ${GREEN}${BOLD}mpwrd-menu${RESET} to configure this device."
   fi
 fi
+
+# Remind when timezone and locale were never configured, e.g. skipped
+# during first login because the location could not be detected.
+# First login writes /var/lib/mpwrd/timezone-locale-pending when it
+# skips that setup, and removes it after a successful setup. Here the
+# marker triggers the warning only while the locale is still a shipped
+# default (C, C.UTF-8, en_US.UTF-8); a locale configured past that set
+# clears a leftover marker instead of warning. Machines intentionally
+# kept on the defaults can dismiss the notice for good by removing the
+# marker. The image inherits the build host's timezone, so the timezone
+# plays no part in this check.
+root="${MPWRD_SYSROOT:-}"
+pending="${root}/var/lib/mpwrd/timezone-locale-pending"
+if [ -e "${pending}" ]; then
+  # An absent, unreadable, or ambiguous LANG is not evidence of setup.
+  # Do not source the file: only inspect a single ordinary LANG assignment.
+  lang="$(grep -sE '^LANG=' "${root}/etc/default/locale")" || lang=""
+  if [[ "$lang" =~ ^LANG=(\"([A-Za-z0-9_.@-]+)\"|([A-Za-z0-9_.@-]+))$ ]]; then
+    locale_value="${BASH_REMATCH[2]}${BASH_REMATCH[3]}"
+  else
+    locale_value=""
+  fi
+  if [[ -z "$locale_value" || "$locale_value" == C || "$locale_value" == C.UTF-8 || "$locale_value" == en_US.UTF-8 ]]; then
+    echo ""
+    echo " ${YELLOW}Timezone/locale not configured!${RESET}"
+    echo " Set them with ${GREEN}${BOLD}armbian-config${RESET} (Personal -> Timezone/Locale), or:"
+    echo "   ${GREEN}${BOLD}timedatectl set-timezone <Area/Location>${RESET}"
+    echo " ${GREY}Keeping the defaults? Remove ${pending} to dismiss.${RESET}"
+  else
+    rm -f "${pending}" 2>/dev/null
+  fi
+fi
