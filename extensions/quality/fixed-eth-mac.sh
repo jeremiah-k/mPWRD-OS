@@ -138,10 +138,12 @@ Description=Set deterministic Ethernet MAC addresses from board serial
 Before=network-pre.target
 Wants=network-pre.target
 After=systemd-udevd.service
+After=systemd-udev-trigger.service
 ConditionPathExists=/sys/class/net
 
 [Service]
 Type=oneshot
+ExecStartPre=-/usr/bin/udevadm settle --timeout=10
 ExecStart=/usr/local/sbin/mpwrd-fixed-eth-mac
 
 [Install]
