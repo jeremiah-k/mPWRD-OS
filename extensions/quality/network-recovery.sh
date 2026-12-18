@@ -42,6 +42,9 @@ function pre_install_distribution_specific__network_recovery() {
 # - Devices whose NetworkManager autoconnect flag is off are skipped;
 #   `nmcli device disconnect` clears that flag, so an intentional
 #   disconnection survives every timer tick.
+# - A profile that already holds an active or activating instance anywhere
+#   is left alone: NetworkManager takes a single-connect profile over when
+#   it is activated again, which would disconnect the working instance.
 # - Only devices in NetworkManager's disconnected state (30) are touched;
 #   anything active, connecting, provisioning, failed or unmanaged is left
 #   alone, and NetworkManager itself reports wired devices without a link
@@ -110,7 +113,7 @@ eligible_profiles() {
 
 # Activate one eligible profile on the first matching disconnected device.
 recover_profile() {
-	local entry="$1" profile_uuid auto ptype dtype bound dev type state devauto
+	local entry="$1" profile_uuid auto ptype pstate dtype bound dev type state devauto
 
 	if ! profile_uuid="$(nmcli -g connection.uuid connection show "${entry}" 2>/dev/null)"; then
 		log "${entry}: no such NetworkManager profile; check ${CONFIG_FILE}"
@@ -125,6 +128,19 @@ recover_profile() {
 
 	auto="$(profile_field "${profile_uuid}" connection.autoconnect)" || return 0
 	[[ "${auto}" == "yes" ]] || return 0
+
+	# A working activation already holds this profile somewhere, or one is
+	# being set up right now: NetworkManager takes a single-connect profile
+	# over when it is activated again, disconnecting the working instance.
+	# An answer without such a state (typically empty: no instance at all)
+	# leaves the profile eligible.
+	pstate="$(profile_field "${profile_uuid}" GENERAL.STATE)" || return 0
+	case "${pstate}" in
+		activated* | activating* | deactivating*)
+			log "${entry}: profile is ${pstate} elsewhere; leaving it alone"
+			return 0
+			;;
+	esac
 
 	ptype="$(profile_field "${profile_uuid}" connection.type)" || return 0
 	case "${ptype}" in
