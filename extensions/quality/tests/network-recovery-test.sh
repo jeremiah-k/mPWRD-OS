@@ -149,6 +149,9 @@ case "${cmd}" in
 		[[ "${1:-}" == "up" && "${2:-}" == "uuid" ]] || unsupported "$@"
 		printf 'connection %s\n' "$*" >> "${NM_ACTIONS}"
 		[[ -n "${MPWRD_TEST_FAIL_UP:-}" ]] && exit 1
+		# Fail the activation for one device only: recovery must try the
+		# next eligible device instead of giving up for the tick.
+		[[ "${MPWRD_TEST_FAIL_UP_IFNAME:-}" == "${5:-}" ]] && exit 1
 		;;
 	device)
 		printf 'device %s\n' "$*" >> "${NM_ACTIONS}"
@@ -193,6 +196,7 @@ run_recovery() { # $1: stat uid the stub should report ("" keeps the real uid)
 	MPWRD_NET_RECOVERY_CONFIG="${CONFIG_FILE}" \
 		MPWRD_TEST_STAT_UID="${1:-}" \
 		MPWRD_TEST_FAIL_UP="${MPWRD_TEST_FAIL_UP:-}" \
+		MPWRD_TEST_FAIL_UP_IFNAME="${MPWRD_TEST_FAIL_UP_IFNAME:-}" \
 		MPWRD_TEST_MESSAGES="${NM_MESSAGES}" \
 		NM_DEVICES="${NM_DEVICES}" \
 		NM_PROFILES="${NM_PROFILES}" \
@@ -407,6 +411,20 @@ write_config "${P_WIFI}"
 run_recovery "0"
 expect_action "connection up uuid ${P_WIFI} ifname wlan1" "inactive profile recovered"
 pass "inactive profile stays eligible"
+
+# One device rejecting the profile must not stop the search: a MAC-bound
+# profile without connection.interface-name is offered every eligible
+# device, and NetworkManager rejects the ones it does not match.
+reset_fixtures
+add_device "eth0" "ethernet" "30 (disconnected)" "yes"
+add_device "eth1" "ethernet" "30 (disconnected)" "yes"
+add_profile "${P_WIRED}" "802-3-ethernet" "" "yes"
+write_config "${P_WIRED}"
+MPWRD_TEST_FAIL_UP_IFNAME=eth0 run_recovery "0"
+expect_action "connection up uuid ${P_WIRED} ifname eth0" "rejected device attempted"
+expect_action "connection up uuid ${P_WIRED} ifname eth1" "next eligible device tried"
+expect_action_count 2 "both eligible devices attempted"
+pass "rejected activation does not stop the search"
 
 # A symlinked config is refused even when its target is a plain root-owned
 # file: the opt-in must be the file itself, not a path to it.

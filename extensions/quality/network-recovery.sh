@@ -45,6 +45,8 @@ function pre_install_distribution_specific__network_recovery() {
 # - A profile that already holds an active or activating instance anywhere
 #   is left alone: NetworkManager takes a single-connect profile over when
 #   it is activated again, which would disconnect the working instance.
+# - One device rejecting a profile does not stop the search; the next
+#   eligible device is tried.
 # - Only devices in NetworkManager's disconnected state (30) are touched;
 #   anything active, connecting, provisioning, failed or unmanaged is left
 #   alone, and NetworkManager itself reports wired devices without a link
@@ -165,8 +167,11 @@ recover_profile() {
 		if nmcli connection up uuid "${profile_uuid}" ifname "${dev}" >/dev/null 2>&1; then
 			return 0
 		fi
-		log "activation failed for ${entry} on ${dev}"
-		return 0
+		# One device rejecting the profile -- a MAC-bound profile offered a
+		# foreign interface, a missing carrier -- must not stop the search:
+		# another eligible device may accept it.
+		log "activation failed for ${entry} on ${dev}; trying the next eligible device"
+		continue
 	done < <(nmcli -t -f DEVICE,TYPE device status 2>/dev/null)
 }
 
