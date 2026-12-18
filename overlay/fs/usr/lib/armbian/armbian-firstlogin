@@ -1011,6 +1011,15 @@ set_timezone_and_locales() {
 
 		# change default locales (atomic write)
 		_f="/etc/default/locale"
+		# A trixie layout can ship this path as a compatibility symlink to
+		# /etc/locale.conf. atomic_write renames its staged file over the
+		# path, which would replace the link and leave the canonical file
+		# stale; resolve the link and update the file it points at.
+		local _real=""
+		if [[ -L "${_f}" ]]; then
+			_real="$(readlink -f -- "${_f}" 2> /dev/null)" || _real=""
+			[[ -n "${_real}" ]] && _f="${_real}"
+		fi
 		if sed "s/=.*/=$(echo ${LOCALES} | cut -d" " -f1)/g" "${_f}" > "${_f}.tmp"; then
 			atomic_write "${_f}.tmp" "${_f}" || return 1
 		else

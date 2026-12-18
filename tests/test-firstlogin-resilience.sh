@@ -617,6 +617,26 @@ out=$(sandbox_run '
 ')
 report "explicit presets configure timezone/locale and clear marker" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
+# A compatibility symlink for the legacy locale path must survive the
+# update: the canonical file it points at is the one that is edited.
+out=$(sandbox_run '
+	mark_timezone_locale_pending
+	rm -f /etc/default/locale
+	printf "LANG=C.UTF-8\n" > /etc/locale.conf
+	ln -s /etc/locale.conf /etc/default/locale
+	PRESET_LOCALE=de_DE.UTF-8
+	PRESET_TIMEZONE=Etc/UTC
+	set_timezone_and_locales < /dev/null > /dev/null 2>&1
+	assert_eq 0 "$?" "preset path succeeds with the symlinked locale file"
+	[[ -L /etc/default/locale ]]
+	assert_eq 0 "$?" "compatibility symlink is preserved"
+	grep -q "LANG=de_DE.UTF-8" /etc/locale.conf
+	assert_eq 0 "$?" "canonical locale file updated through the link"
+	assert_no_file /var/lib/mpwrd/timezone-locale-pending "marker cleared on success"
+	sandbox_result
+')
+report "locale setup updates the canonical file behind a compatibility symlink" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+
 out=$(sandbox_run '
 	mark_timezone_locale_pending
 	export TIMEDATECTL_STATUS=1
