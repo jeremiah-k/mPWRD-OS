@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - main
+      - "**-review"
   push:
     branches:
       - main
