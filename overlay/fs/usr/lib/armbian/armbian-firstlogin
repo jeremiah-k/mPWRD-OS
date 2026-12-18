@@ -1,0 +1,1826 @@
+#!/bin/bash
+#
+# Copyright (c) Authors: https://www.armbian.com/authors
+#
+# This file is licensed under the terms of the GNU General Public
+# License version 2. This program is licensed "as is" without any
+# warranty of any kind, whether express or implied.
+
+# Derived from armbian/build v26.08 armbian-firstlogin. Re-diff against the
+# pinned release before bumping armbian_ref: newer releases add first-login
+# features this override does not carry.
+
+# read distribution status
+# shellcheck source=/dev/null
+[[ -f /etc/lsb-release ]] && . /etc/lsb-release
+[[ -f /etc/os-release ]] && . /etc/os-release
+[[ -z "$DISTRIB_CODENAME" ]] && DISTRIB_CODENAME="${VERSION_CODENAME}"
+[[ -n "$DISTRIB_CODENAME" && -f /etc/armbian-distribution-status ]] && DISTRIBUTION_STATUS=$(grep "^$DISTRIB_CODENAME" /etc/armbian-distribution-status | cut -d"=" -f2 | cut -d";" -f1)
+
+. /etc/armbian-release
+. /usr/lib/armbian/armbian-common
+
+# Durable, root-owned state used across runs. Plain assignments on purpose:
+# nothing here may be overridden from the calling environment.
+MPWRD_STATE_DIR="/var/lib/mpwrd"
+TIMEZONE_LOCALE_PENDING="${MPWRD_STATE_DIR}/timezone-locale-pending"
+FIRSTLOGIN_USER_RECORD="${MPWRD_STATE_DIR}/firstlogin-user"
+
+mark_timezone_locale_pending() {
+	mkdir -p "${MPWRD_STATE_DIR}" || return 1
+	chown root:root "${MPWRD_STATE_DIR}" 2> /dev/null
+	chmod 0755 "${MPWRD_STATE_DIR}" 2> /dev/null
+	install -m 0644 /dev/null "${TIMEZONE_LOCALE_PENDING}" || return 1
+}
+
+clear_timezone_locale_pending() {
+	rm -f "${TIMEZONE_LOCALE_PENDING}"
+}
+
+settle_timezone_locale_pending() {
+	# Record the MOTD pending state according to what this run actually
+	# configured: the marker is cleared only when a locale was generated or
+	# a timezone set attempt succeeded. A failed timezone set
+	# (TIMEZONE_SET=0) keeps the marker, as does a run that kept the
+	# defaults -- e.g. when the operator picks "Skip generating locales"
+	# and no timezone is known.
+	if [[ "${TIMEZONE_SET:-}" == 0 ]]; then
+		mark_timezone_locale_pending
+		return 0
+	fi
+	if [[ -n "${LOCALES:-}" || -n "${TIMEZONE_SET:-}" ]]; then
+		clear_timezone_locale_pending
+	else
+		mark_timezone_locale_pending
+	fi
+}
+
+check_abort() {
+
+	# An interrupt is not an opt-out: the pending marker stays in place and
+	# setup reruns on the next login. Skipping first-login setup permanently
+	# is a separate, explicit action: log in as root and remove
+	# /root/.not_logged_in_yet.
+	echo -e "\nSetup interrupted. It will resume on the next login.\n"
+	stty echo 2> /dev/null
+	# A candidate network change live at this moment -- an interrupted
+	# `netplan apply`, or a Wi-Fi attempt probing the link -- must not
+	# survive the interrupt: the next login would find a half-configured
+	# network instead of a resumable setup.
+	rollback_netplan_change
+	trap - INT
+	exit 130
+
+}
+
+# One interrupt handler for the whole procedure: every prompt below runs
+# with the terminal in a non-default state at some point, and piecemeal
+# ignore and restore toggling left whole sections where Ctrl-C was dead.
+trap check_abort INT
+
+mask2cidr() {
+	# Print the CIDR prefix for a dotted netmask. Diagnostics go to stderr
+	# and a bad mask fails with nonzero status so callers stop before a
+	# broken address reaches a Netplan file.
+	local nbits=0 dec partial_seen=""
+	local -a octets=()
+	if ! IFS=. read -r -a octets <<< "${1:-}" || [[ ${#octets[@]} -ne 4 ]]; then
+		echo "Error: '${1:-}' is not a dotted netmask" >&2
+		return 1
+	fi
+	for dec in "${octets[@]}"; do
+		# A valid netmask is a contiguous run of one-bits: once an octet is
+		# partial, every later octet must be zero, so masks like
+		# 255.128.128.0 or 0.255.0.0 cannot silently become a wrong prefix.
+		if [[ -n "${partial_seen}" && "$dec" != 0 ]]; then
+			echo "Error: '${1}' sets bits after a partial octet" >&2
+			return 1
+		fi
+		case $dec in
+			255) nbits=$((nbits + 8)) ;;
+			254) nbits=$((nbits + 7)) ;;
+			252) nbits=$((nbits + 6)) ;;
+			248) nbits=$((nbits + 5)) ;;
+			240) nbits=$((nbits + 4)) ;;
+			224) nbits=$((nbits + 3)) ;;
+			192) nbits=$((nbits + 2)) ;;
+			128) nbits=$((nbits + 1)) ;;
+			0) ;;
+			*) echo "Error: '$dec' in '${1}' is not recognised" >&2
+				return 1
+		esac
+		[[ "$dec" != 255 ]] && partial_seen=1
+	done
+	echo "$nbits"
+}
+
+yaml_quote() {
+	# Serialize a preset string as a double-quoted YAML scalar: backslashes
+	# first, then double quotes. Netplan reads the bytes back exactly as the
+	# preset supplied them, including commas, spaces and backslashes.
+	local s=${1-}
+	s=${s//\\/\\\\}
+	s=${s//\"/\\\"}
+	printf '"%s"' "$s"
+}
+
+# Network change an interrupt or a later failure must roll back: the
+# replaced Netplan file, the backup holding its previous content (empty
+# when the file is new and must be removed), and a legacy default file
+# with its own backup.
+NETPLAN_ROLLBACK_TARGET=""
+NETPLAN_ROLLBACK_BACKUP=""
+NETPLAN_ROLLBACK_LEGACY=""
+NETPLAN_ROLLBACK_LEGACY_BACKUP=""
+
+register_netplan_rollback() { # target backup [legacy_target legacy_backup]
+	NETPLAN_ROLLBACK_TARGET=${1-}
+	NETPLAN_ROLLBACK_BACKUP=${2-}
+	NETPLAN_ROLLBACK_LEGACY=${3-}
+	NETPLAN_ROLLBACK_LEGACY_BACKUP=${4-}
+}
+
+clear_netplan_rollback() {
+	NETPLAN_ROLLBACK_TARGET=""
+	NETPLAN_ROLLBACK_BACKUP=""
+	NETPLAN_ROLLBACK_LEGACY=""
+	NETPLAN_ROLLBACK_LEGACY_BACKUP=""
+}
+
+restore_netplan_file() { # backup target
+	# Reinstall a backup as the live configuration from a staged copy.
+	# atomic_write renames its source onto the destination before it syncs
+	# the result, so restoring from the backup itself would consume the
+	# only copy of the working configuration before the sync outcome is
+	# known. The staged copy keeps the backup in place through every
+	# failure: it is removed only once the restore is durable, and its
+	# path is reported otherwise so the operator can retry by hand.
+	local backup=${1-} target=${2-} tmp
+	if [[ ! -f "${backup}" ]]; then
+		echo "Error: backup ${backup} vanished; cannot restore ${target}." >&2
+		return 1
+	fi
+	tmp=$(mktemp "${target}.restore.XXXXXXXX") || {
+		echo "Error: cannot stage the restore of ${target}; the backup is kept at ${backup}." >&2
+		return 1
+	}
+	if ! cp -p -- "${backup}" "${tmp}"; then
+		rm -f -- "${tmp}"
+		echo "Error: cannot stage the restore of ${target}; the backup is kept at ${backup}." >&2
+		return 1
+	fi
+	if ! atomic_write "${tmp}" "${target}" 600; then
+		rm -f -- "${tmp}"
+		echo "Error: restoring ${target} failed; the backup is kept at ${backup}." >&2
+		return 1
+	fi
+	rm -f -- "${backup}"
+	return 0
+}
+
+rollback_netplan_change() {
+	# Restore the previous Netplan state: the candidate is replaced by its
+	# backup (or removed when there was none), a removed legacy default is
+	# put back, and the restored configuration is applied. Safe to call
+	# with nothing registered. A restore that cannot be completed keeps
+	# the backup file and reports its path instead of destroying the last
+	# copy of the working configuration.
+	[[ -z "${NETPLAN_ROLLBACK_TARGET}" ]] && return 0
+	if [[ -n "${NETPLAN_ROLLBACK_BACKUP}" && -f "${NETPLAN_ROLLBACK_BACKUP}" ]]; then
+		restore_netplan_file "${NETPLAN_ROLLBACK_BACKUP}" "${NETPLAN_ROLLBACK_TARGET}" \
+			|| echo "Error: check /etc/netplan by hand; the previous configuration is in the kept backup." >&2
+	else
+		rm -f -- "${NETPLAN_ROLLBACK_TARGET}"
+	fi
+	if [[ -n "${NETPLAN_ROLLBACK_LEGACY}" && -f "${NETPLAN_ROLLBACK_LEGACY_BACKUP}" ]]; then
+		restore_netplan_file "${NETPLAN_ROLLBACK_LEGACY_BACKUP}" "${NETPLAN_ROLLBACK_LEGACY}" \
+			|| echo "Error: check ${NETPLAN_ROLLBACK_LEGACY} by hand; its backup is kept." >&2
+	fi
+	netplan apply || echo "Error: netplan apply failed while restoring the previous network configuration." >&2
+	clear_netplan_rollback
+}
+
+replace_netplan_file() {
+	# Replace a Netplan file atomically. The staged copy is created 0600 so
+	# Wi-Fi secrets are never world-readable, `netplan apply` must succeed
+	# (--timeout is a `netplan try` option, not an `apply` option), and
+	# every failure after the first state change routes through
+	# rollback_netplan_change, which restores the previous file -- including
+	# the default DHCP configuration that the Ethernet preset replaces --
+	# before returning. The candidate is fully written before the legacy
+	# default is removed, so a failed write never deletes the working
+	# configuration.
+	local target=${1-} content=${2-} legacy_remove=${3-} backup="" legacy_backup="" tmp
+	if [[ -f "${target}" ]]; then
+		backup="${target}.firstlogin-backup.$$"
+		cp -p -- "${target}" "${backup}" || return 1
+	fi
+	if [[ -n "${legacy_remove}" && -f "${legacy_remove}" ]]; then
+		legacy_backup="${legacy_remove}.firstlogin-backup.$$"
+		cp -p -- "${legacy_remove}" "${legacy_backup}" \
+			|| { [[ -n "${backup}" ]] && rm -f -- "${backup}"; return 1; }
+	fi
+	register_netplan_rollback "${target}" "${backup}" "${legacy_remove}" "${legacy_backup}"
+	tmp=$(mktemp "${target}.tmp.XXXXXXXX") || {
+		clear_netplan_rollback
+		[[ -n "${backup}" ]] && rm -f -- "${backup}"
+		[[ -n "${legacy_backup}" ]] && rm -f -- "${legacy_backup}"
+		return 1
+	}
+	if ! printf '%s\n' "${content}" > "${tmp}"; then
+		rm -f -- "${tmp}"
+		clear_netplan_rollback
+		[[ -n "${backup}" ]] && rm -f -- "${backup}"
+		[[ -n "${legacy_backup}" ]] && rm -f -- "${legacy_backup}"
+		return 1
+	fi
+	if ! atomic_write "${tmp}" "${target}" 600; then
+		# atomic_write can fail after the rename (the sync on the installed
+		# file reports an error), so the candidate may be live even though
+		# this reports failure: the same rollback path a failed apply takes
+		# puts the previous configuration back.
+		rm -f -- "${tmp}"
+		rollback_netplan_change
+		return 1
+	fi
+	# The legacy default is only removed once the replacement is in place.
+	if [[ -n "${legacy_remove}" && -f "${legacy_remove}" ]]; then
+		rm -f -- "${legacy_remove}"
+	fi
+	if ! netplan apply; then
+		echo "Error: netplan apply failed; restoring the previous network configuration." >&2
+		rollback_netplan_change
+		return 1
+	fi
+	clear_netplan_rollback
+	[[ -n "${backup}" ]] && rm -f -- "${backup}"
+	[[ -n "${legacy_backup}" ]] && rm -f -- "${legacy_backup}"
+	return 0
+}
+
+valid_key_record() {
+	# One authorized_keys record: a known key type followed by a
+	# well-formed base64 blob and an optional comment. Records with
+	# per-key options are not accepted. ssh-keygen decodes and parses the
+	# blob when it is available; without it, the base64 shape and padding
+	# are still enforced, so neither garbage nor a truncated blob passes.
+	local record=${1-} ktype blob ktmp st
+	read -r ktype blob _ <<< "${record}"
+	case "${ktype}" in
+		ssh-rsa|ssh-dss|ssh-ed25519|ecdsa-sha2-nistp256|ecdsa-sha2-nistp384|ecdsa-sha2-nistp521|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com) ;;
+		*) return 1 ;;
+	esac
+	[[ "${blob}" =~ ^[A-Za-z0-9+/]+={0,2}$ ]] || return 1
+	(( ${#blob} % 4 == 0 )) || return 1
+	if command -v ssh-keygen > /dev/null 2>&1; then
+		ktmp=$(mktemp) || return 1
+		printf '%s %s\n' "${ktype}" "${blob}" > "${ktmp}"
+		ssh-keygen -lf "${ktmp}" > /dev/null 2>&1
+		st=$?
+		rm -f -- "${ktmp}"
+		return "${st}"
+	fi
+	return 0
+}
+
+validate_authorized_keys() {
+	# Every non-comment record must be a well-formed OpenSSH public key
+	# and at least one record must be present: one garbage line must not
+	# replace an authorized_keys file.
+	local record found=0
+	# read without a trailing newline still fills the variable, so the
+	# last record of a body that does not end in one is validated too.
+	while IFS= read -r record || [[ -n "${record}" ]]; do
+		[[ -z "${record//[[:space:]]/}" ]] && continue
+		[[ "${record}" == "#"* ]] && continue
+		valid_key_record "${record}" || return 1
+		found=1
+	done < "${1}"
+	[[ "${found}" == 1 ]]
+}
+
+fetch_authorized_keys() {
+	# Download an authorized_keys file over an authenticated transport with
+	# bounded connect, transfer and total retry time; validate the body as
+	# SSH public keys; install atomically with the requested ownership.
+	# Returns 1 without touching the destination on any failure. The body
+	# goes to the staged file through curl's own output handling so a
+	# retried download truncates it instead of appending, and redirects
+	# may only land on https (curl's default redirect set includes plain
+	# http, and the body is installed as trusted key material).
+	local url=${1-} dest=${2-} owner=${3-} tmp
+	case "${url}" in
+		https://*) ;;
+		*) echo "Error: SSH key URL '${url}' must use https://" >&2
+			return 1 ;;
+	esac
+	tmp=$(mktemp "${dest}.tmp.XXXXXXXX") || return 1
+	# --disable first: a /root/.curlrc must not weaken the authenticated
+	# transport trusted key material travels over.
+	if ! curl --disable --fail --silent --show-error --location --retry 2 --retry-max-time 60 \
+		--connect-timeout 3 --max-time 30 --proto-redir =https \
+		-o "${tmp}" "${url}"; then
+		rm -f -- "${tmp}"
+		return 1
+	fi
+	sed -i $'s/\r$//' "${tmp}"
+	if ! validate_authorized_keys "${tmp}"; then
+		echo "Error: download from '${url}' does not look like SSH public keys" >&2
+		rm -f -- "${tmp}"
+		return 1
+	fi
+	atomic_write "${tmp}" "${dest}" 600 "${owner}" || { rm -f -- "${tmp}"; return 1; }
+	return 0
+}
+
+fetch_preset_configuration() {
+	# Replace /root/.not_logged_in_yet with a remote preset. The transport
+	# must be authenticated (https), the download bounded, and the body
+	# line-ending-normalized and syntax-checked before it is installed or
+	# sourced as root. The body goes to the staged file through curl's own
+	# output handling so a retried download truncates it instead of
+	# appending, and redirects may only land on https: a redirect to plain
+	# http would source unauthenticated content as root.
+	local url=${1-} tmp
+	case "${url}" in
+		https://*) ;;
+		*) echo "Error: PRESET_CONFIGURATION '${url}' must use https://" >&2
+			return 1 ;;
+	esac
+	tmp=$(mktemp "/root/.not_logged_in_yet.tmp.XXXXXXXX") || return 1
+	# --disable first: a /root/.curlrc must not weaken the authenticated
+	# transport a preset sourced as root travels over.
+	if ! curl --disable --fail --silent --show-error --location --retry 2 --retry-max-time 60 \
+		--connect-timeout 3 --max-time 30 --proto-redir =https \
+		-o "${tmp}" "${url}"; then
+		rm -f -- "${tmp}"
+		return 1
+	fi
+	sed -i $'s/\r$//' "${tmp}"
+	if [[ ! -s "${tmp}" ]] || ! bash -n "${tmp}"; then
+		rm -f -- "${tmp}"
+		return 1
+	fi
+	atomic_write "${tmp}" "/root/.not_logged_in_yet" 600 || { rm -f -- "${tmp}"; return 1; }
+	return 0
+}
+
+
+createYAML() {
+	# Assemble the Netplan document with real line breaks and quoted
+	# scalars; preset values are never passed through escape expansion.
+	local yaml=""
+	printf -v yaml '%s\n' "network:"
+	printf -v yaml '%s  %s:\n' "$yaml" "$DEVTYPE"
+	printf -v yaml '%s    %s:\n' "$yaml" "$DEVICE_NAME"
+	if [[ "${PRESET_NET_USE_STATIC}" == 1 ]]; then
+		printf -v yaml '%s      addresses:\n' "$yaml"
+		printf -v yaml '%s        - %s/%s\n' "$yaml" "$PRESET_NET_STATIC_IP" "$PRESET_NET_STATIC_MASK"
+		[[ -n "${PRESET_NET_STATIC_GATEWAY}" ]] && printf -v yaml '%s      routes:\n' "$yaml"
+		[[ -n "${PRESET_NET_STATIC_GATEWAY}" ]] && printf -v yaml '%s        - to: default\n' "$yaml"
+		[[ -n "${PRESET_NET_STATIC_GATEWAY}" ]] && printf -v yaml '%s          via: %s\n' "$yaml" "$PRESET_NET_STATIC_GATEWAY"
+		[[ -n "${PRESET_NET_STATIC_DNS}" ]] && printf -v yaml '%s      nameservers:\n' "$yaml"
+		[[ -n "${PRESET_NET_STATIC_DNS}" ]] && printf -v yaml '%s        addresses: [%s]\n' "$yaml" "$PRESET_NET_STATIC_DNS"
+	else
+		printf -v yaml '%s      dhcp4: yes\n' "$yaml"
+		printf -v yaml '%s      dhcp6: yes\n' "$yaml"
+	fi
+	if [[ "${PRESET_NET_WIFI_ENABLED}" == 1 ]]; then
+		[[ -n "${PRESET_NET_WIFI_COUNTRYCODE}" ]] && printf -v yaml '%s      regulatory-domain: %s\n' "$yaml" "$(yaml_quote "${PRESET_NET_WIFI_COUNTRYCODE}")"
+		[[ -n "${PRESET_NET_WIFI_SSID}" ]] && printf -v yaml '%s      access-points:\n' "$yaml"
+		[[ -n "${PRESET_NET_WIFI_SSID}" ]] && printf -v yaml '%s        %s:\n' "$yaml" "$(yaml_quote "${PRESET_NET_WIFI_SSID}")"
+		[[ -n "${PRESET_NET_WIFI_KEY}" ]] && printf -v yaml '%s          password: %s\n' "$yaml" "$(yaml_quote "${PRESET_NET_WIFI_KEY}")"
+	fi
+	printf '%s' "$yaml"
+}
+
+do_firstrun_automated_network_configuration()
+{
+	#-----------------------------------------------------------------------------
+	#Config FP
+	local fp_config='/root/.not_logged_in_yet'
+
+	#-----------------------------------------------------------------------------
+	#Grab user requested settings
+	if [[ -f $fp_config ]]; then
+
+		# Convert line endings to Unix from Dos
+		sed -i $'s/\r$//' "$fp_config"
+
+		# check syntax
+		bash -n "$fp_config" || return
+
+		# Load vars directly from file
+		source "$fp_config"
+
+		# Obtain backward configuration compatibility
+		PRESET_NET_STATIC_DNS=${PRESET_NET_STATIC_DNS// /,}
+
+		#-----------------------------------------------------------------------------
+		# Set Network
+		if [[ $PRESET_NET_CHANGE_DEFAULTS == 1 ]]; then
+
+			# A preset can carry static settings without asking first login
+			# to apply them (CHANGE_DEFAULTS=0); the mask is validated only
+			# on the path that writes Netplan, so an unused static value
+			# cannot stop the whole procedure.
+			if [[ "${PRESET_NET_USE_STATIC}" == 1 ]]; then
+				local cidr
+				if ! cidr=$(mask2cidr "${PRESET_NET_STATIC_MASK:-}"); then
+					echo "Error: preset netmask '${PRESET_NET_STATIC_MASK:-}' is invalid; keeping the previous network configuration." >&2
+					return 1
+				fi
+				PRESET_NET_STATIC_MASK=$cidr
+			fi
+
+			# - Get name of 1st available ethernet and wifi adapter
+			eth_index="$(ip link | awk -F: '$0 !~ "lo|vir|wl|^[^0-9]"{print $2;getline}' | sed 's/^[ \t]*//' | grep "^e" | head -1)"
+			wlan_index="$(iw dev | awk '$1=="Interface"{print $2}' | head -n 1)"
+
+			local CONFIG_NAME="-dhcp"
+			# for static IP we only append settings
+			if [[ $PRESET_NET_USE_STATIC == 1 ]]; then
+				local CONFIG_NAME="-static"
+			fi
+
+			local yaml_content
+
+			# - Wifi enable
+			if [[ $PRESET_NET_WIFI_ENABLED == 1 ]]; then
+
+				# Only touch Netplan when the adapter type the preset selects
+				# actually exists.
+				if [[ -z "${wlan_index}" ]]; then
+					echo "Error: preset enables Wi-Fi but no wireless adapter was found; keeping the previous network configuration." >&2
+					return 1
+				fi
+				DEVICE_NAME=${wlan_index}
+				DEVTYPE=wifis
+				yaml_content=$(createYAML) || return 1
+				replace_netplan_file "/etc/netplan/30-${DEVTYPE}${CONFIG_NAME}.yaml" "$yaml_content" "" || return 1
+				PRESET_NET_ETHERNET_ENABLED=0
+
+			# - Ethernet enable
+			elif [[ $PRESET_NET_ETHERNET_ENABLED == 1 ]]; then
+
+				if [[ -z "${eth_index}" ]]; then
+					echo "Error: preset enables Ethernet but no Ethernet adapter was found; keeping the previous network configuration." >&2
+					return 1
+				fi
+				DEVICE_NAME=${eth_index}
+				DEVTYPE=ethernets
+				yaml_content=$(createYAML) || return 1
+				# The default catch-all DHCP file is removed together with the
+				# replacement; replace_netplan_file restores both when the
+				# apply fails.
+				replace_netplan_file "/etc/netplan/30-${DEVTYPE}${CONFIG_NAME}.yaml" "$yaml_content" "/etc/netplan/10-dhcp-all-interfaces.yaml" || return 1
+				PRESET_NET_WIFI_ENABLED=0
+			fi
+
+		fi
+	fi
+} #do_firstrun_automated_network_configuration
+
+
+# Try to retrieve the local IP address to display
+get_local_ip_addr() {
+	# How many seconds to wait at maximum to find out the local IP address
+	local ip_wait_seconds_counter=6
+	local local_device_ip=""
+	local retry_message=""
+
+	while [[ -z "$local_device_ip" ]] && [ ${ip_wait_seconds_counter} -ge 0 ]; do
+		local_device_ip=$(ip -4 addr show scope global | grep inet | awk '{print $2}' | cut -d/ -f1 | awk '{$1=$1}1' FS='\n' OFS=',' RS=)
+
+		# Set retry message if some retries are left, but no IP address has been found yet
+		if [[ -z "$local_device_ip" ]] && [[ $ip_wait_seconds_counter -gt 0 ]]; then
+			retry_message="\e[1m\e[97mWaiting for local connection!\x1B[0m Retrying... (${ip_wait_seconds_counter})"
+		# Empty retry message if IP address has been found
+		elif [[ -n "$local_device_ip" ]]; then
+			retry_message=""
+		# Set timeout message if no retries are left and no IP address has been found
+		else
+			retry_message="\e[1m\e[31mNetwork connection timeout!\x1B[0m"
+		fi
+
+		# Display the message
+		echo -e "\e[1A\e[KIP address: \x1B[92m${local_device_ip}\x1B[0m ${retry_message}"
+
+		# Wait for 1 second if the IP has not yet been found
+		if [[ -z "$local_device_ip" ]]; then
+			sleep 1
+		fi
+
+		ip_wait_seconds_counter=$((ip_wait_seconds_counter - 1))
+	done
+}
+
+read_password() {
+
+	unset password
+	unset charcount
+	prompt="$1 password: "
+
+	stty -echo
+
+	charcount=0
+	while IFS= read -p "$prompt" -r -s -n 1 char; do
+		if [[ $char == $'\0' ]]; then
+			break
+		fi
+
+		# Handle backspace
+		if [[ $char == $'\177' ]]; then
+			if [ $charcount -gt 0 ]; then
+				charcount=$((charcount - 1))
+				prompt=$'\b \b'
+				password="${password%?}"
+			else
+				prompt=''
+			fi
+		elif [[ $char != *[![:print:]]* ]]; then
+			charcount=$((charcount + 1))
+			prompt='*'
+			password+="$char"
+		else
+			prompt=''
+		fi
+	done
+
+	stty echo
+
+}
+
+set_shell() {
+
+	readarray -t optionsAudits <<< "$(grep "zsh\|/bash" /etc/shells | sed 's/\/bin\///g' | sed 's/\/usr//g' | uniq)"
+	USER_SHELL="bash"
+
+	if [[ "${#optionsAudits[@]}" -gt 1 ]]; then
+		while :; do
+			if [ -z "$PRESET_USER_SHELL" ]; then
+				i=1
+				echo -e "\nChoose default system command shell:\n"
+				for o in "${optionsAudits[@]}"; do
+					echo "$i) $o"
+					i=$((i + 1))
+				done
+				read -r reply
+			else
+				reply=""
+				for index in "${!optionsAudits[@]}"; do
+					if [[ "${optionsAudits[$index]}" == "$PRESET_USER_SHELL" ]]; then
+						reply=$((index + 1))
+						break
+					fi
+				done
+				if [[ -z "${reply}" ]]; then
+					# A preset naming a shell that is not offered keeps the
+					# default instead of prompting an unattended install.
+					break
+				fi
+			fi
+			# Accept every displayed choice: validate the index against the
+			# list length instead of hard-coding 1 and 2.
+			if [[ "${reply}" =~ ^[0-9]+$ ]] && [[ "${reply}" -ge 1 && "${reply}" -le "${#optionsAudits[@]}" ]]; then
+				USER_SHELL="${optionsAudits[$((reply - 1))]}"
+				break
+			fi
+		done
+	# Display shell selection only if needs to be selected
+	echo -e "\nShell: \x1B[92m${USER_SHELL^^}\x1B[0m"
+	fi
+
+	SHELL_PATH=$(grep "/$USER_SHELL$" /etc/shells | tail -1)
+	# chsh must receive the same path written for future users below: a
+	# substring match here resolved USER_SHELL=bash to /bin/bash-static
+	# while SHELL_PATH kept /bin/bash, leaving root and the new account on
+	# different shells. A failed chsh fails the step like every other
+	# shell change here.
+	chsh -s "${SHELL_PATH}" || return 1
+
+	# Change shell for future users. useradd reads /etc/default/useradd;
+	# /etc/adduser.conf is optional, so guard that edit.
+	local _f="/etc/default/useradd"
+	if sed "s|^SHELL=.*|SHELL=${SHELL_PATH}|" "${_f}" > "${_f}.tmp"; then
+		atomic_write "${_f}.tmp" "${_f}" || return 1
+	else
+		rm -f "${_f}.tmp"
+		return 1
+	fi
+	if [[ -f /etc/adduser.conf ]]; then
+		_f="/etc/adduser.conf"
+		if sed "s|^DSHELL=.*|DSHELL=${SHELL_PATH}|" "${_f}" > "${_f}.tmp"; then
+			atomic_write "${_f}.tmp" "${_f}" || return 1
+		else
+			rm -f "${_f}.tmp"
+			return 1
+		fi
+	fi
+
+}
+
+set_timezone_and_locales() {
+
+	# Grab this machine's public IP address
+	PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
+
+	# Check if we have wireless adaptor
+	WIFI_DEVICE=$(LC_ALL=C iw dev | awk '$1=="Interface"{print $2}' 2> /dev/null)
+
+	if [ -z "$PUBLIC_IP" ]; then
+
+		# ask for connecting to wireless if wifi device is found
+		if [[ -n "$WIFI_DEVICE" ]]; then
+			echo -e "Internet connection was \x1B[91mnot detected\x1B[0m."
+			echo ""
+			unset response
+			while [[ ! "${response}" =~ ^(Y|y|N|n)$ ]]; do
+				if [ -z $PRESET_CONNECT_WIRELESS ];then
+					read -r -p "Connect via wireless? [Y/n] " response
+					response=${response:-Y}
+				else
+					response=n
+				fi
+			done
+			if [[ "${response}" =~ ^(Y|y)$ ]]; then
+
+				# We could have multiple devices
+				if (( $(grep -c . <<<"$WIFI_DEVICE") > 1 )); then
+					local -a WIFI_DEVICE_LIST=()
+					readarray -t WIFI_DEVICE_LIST < <(printf '%s\n' ${WIFI_DEVICE} | sed 's/^[ \t]*//' | sed 's/"//g' | sed 's/ESSID://')
+					scanning=0
+					input=""
+					while [[ ${scanning} -lt 3 ]]; do
+						scanning=$(( scanning + 1 ))
+						echo -e "\nMultiple wireless adaptors detected. Choose primary:\n"
+						# Keep the displayed number separate from the device name:
+						# names with commas or digits survive untouched.
+						for index in "${!WIFI_DEVICE_LIST[@]}"; do
+							printf '%s\t%s\n' "$((index + 1))" "${WIFI_DEVICE_LIST[$index]}"
+						done
+						echo ""
+						read -r -p "Enter a number of wireles adaptor: " input
+						[[ -z "${input}" ]] && input=1
+						if [[ "${input}" =~ ^[0-9]+$ ]] && (( input >= 1 && input <= ${#WIFI_DEVICE_LIST[@]} )); then
+							break
+						fi
+						input=""
+					done
+					# An out-of-range or exhausted selection keeps the first
+					# adapter; the menu number never becomes part of the name.
+					if [[ -n "${input}" ]]; then
+						WIFI_DEVICE="${WIFI_DEVICE_LIST[$((input - 1))]}"
+					else
+						WIFI_DEVICE="${WIFI_DEVICE_LIST[0]}"
+					fi
+				fi
+
+
+				# bring up wifi device (not done by networkd, only by NetworkManager)
+				ip link set ${WIFI_DEVICE} up
+				# get list of wireless networks
+				scanning=0
+				broken=1
+				local -a SSID_LIST=()
+				while [[ ${scanning} -lt 3 ]]; do
+					sleep 0.5
+					scanning=$(( scanning + 1 ))
+					# iw prints SSIDs raw: strip only the SSID: prefix and keep
+					# every byte of the name, quotes included, so an SSID with
+					# quotation marks survives into yaml_quote unharmed instead
+					# of being mangled before it reaches the Netplan file.
+					readarray -t SSID_LIST < <(iw dev ${WIFI_DEVICE} scan 2> /dev/null | grep -E 'SSID' | sed 's/^[ \t]*//' | sed 's/^SSID: //' | sed '/^$/d' | sort | uniq)
+					if [[ ${#SSID_LIST[@]} -gt 0 ]]; then broken=0; break; fi
+				done
+				# wifi can also fail
+				if [[ ${broken} == 1 ]]; then
+					echo -e "\nWireless connection was \x1B[91mnot detected\x1B[0m.\n"
+				else
+					echo -e "\nDetected wireless networks:\n"
+					scanning=0
+					broken=1
+					while [[ ${scanning} -lt 3 ]]; do
+						scanning=$(( scanning + 1 ))
+						while [[ 1 ]] ; do
+							for index in "${!SSID_LIST[@]}"; do
+								printf '%s\t%s\n' "$((index + 1))" "${SSID_LIST[$index]}"
+							done
+							echo ""
+							read -r -p "Enter a number of SSID: " input
+							# Validate against the number of displayed networks so a
+							# stray number cannot select an empty entry; the SSID
+							# itself stays whole, commas included.
+							if [[ "${input}" =~ ^[0-9]+$ ]] && (( input >= 1 && input <= ${#SSID_LIST[@]} )); then break; fi
+						done
+						# get password; the passphrase is secret input and is
+						# read with echo disabled like every other password
+						# prompt on this flow (the interrupt handler restores
+						# the terminal when the read is interrupted)
+						while [[ -n "${input}" ]] ; do
+							SSID="${SSID_LIST[$((input - 1))]}"
+							echo ""
+							stty -echo 2> /dev/null
+							read -r -p "Enter a password for ${SSID}: " password
+							stty echo 2> /dev/null
+							echo ""
+							break
+						done
+
+						# generate config
+						local _f="/etc/netplan/30-wifis-dhcp.yaml"
+						# Keep the previous file (a preset may have installed one)
+						# so a failed interactive attempt can restore it later.
+						if [[ -z "${WIFI_PREV_FILE+x}" ]]; then
+							if [[ -f "${_f}" ]]; then
+								WIFI_PREV_FILE="${_f}.firstlogin-backup.$$"
+								cp -p -- "${_f}" "${WIFI_PREV_FILE}" || return 1
+							else
+								WIFI_PREV_FILE=""
+							fi
+						fi
+						# Register the live change for the interrupt handler:
+						# during apply and the probing window below, Ctrl-C
+						# must restore the previous file instead of leaving
+						# the unproven candidate in place.
+						register_netplan_rollback "${_f}" "${WIFI_PREV_FILE}" "" ""
+						local wifi_tmp
+						# A staging failure on this or a later attempt must not
+						# leave an unproven candidate installed: a previous
+						# attempt of this wizard may already hold the live
+						# Netplan file. Roll it back before reporting failure.
+						wifi_tmp=$(mktemp "${_f}.tmp.XXXXXXXX") || { rollback_netplan_change; return 1; }
+						if cat <<- EOF > "${wifi_tmp}"
+						# Created by Armbian firstlogin script
+						network:
+						  wifis:
+						    ${WIFI_DEVICE}:
+						      dhcp4: yes
+						      dhcp6: yes
+						      access-points:
+						        $(yaml_quote "${SSID}"):
+						          password: $(yaml_quote "${password}")
+						EOF
+						then
+							atomic_write "${wifi_tmp}" "${_f}" 600 || { rollback_netplan_change; return 1; }
+						else
+							rm -f "${wifi_tmp}"
+							rollback_netplan_change
+							return 1
+						fi
+
+
+						# apply to netplan; --timeout is a `netplan try` option,
+						# not an `apply` option, and the result must be known
+						# before anything probes the link
+						systemctl daemon-reload
+						apply_ok=0
+						if netplan apply; then
+							apply_ok=1
+						else
+							echo "Error: netplan apply failed for the selected network." >&2
+						fi
+
+						# wireless link probing
+						pinging=10
+						broken=1
+						WIRELESSLINK=""
+						echo ""
+						while [[ ${apply_ok} == 1 && ${pinging} -gt 1 && -n "${password}" ]]; do
+							pinging=$(( pinging - 1 ))
+							printf "\rProbing wireless link ($pinging)"
+							WIRELESSLINK=$(iw "${WIFI_DEVICE}" link 2> /dev/null | grep -F -- "${SSID}")
+							sleep 2
+							# exit if connection is suffesful
+							if [[ "${WIRELESSLINK}" == *"${SSID}"* ]]; then
+								broken=0
+								break
+							fi
+						done
+
+						if [[ ${broken} == 1 ]]; then
+							echo -e "\n\nWireless link was \x1B[91mnot detected\x1B[0m. Wrong password or weak signal."
+						fi
+						# get public IP probing
+						broken=1
+						pinging=10
+
+						while [[ ${pinging} -gt 1 && -n "${password}" && "${WIRELESSLINK}" == *"${SSID}"* ]]; do
+							pinging=$(( pinging - 1 ))
+							printf "\rProbing internet connection ($pinging)"
+							PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
+							if [[ -n "$PUBLIC_IP" ]]; then
+								broken=0
+								break
+							else
+								sleep 5
+							fi
+						done
+						echo ""
+
+						if [[ ${broken} == 0 ]]; then
+							break
+						fi
+					done
+
+						if [[ ${broken} == 1 ]]; then
+							echo -e "\n\x1B[91mUnable to connect to Access Point\x1B[0m.\n"
+							# A failed interactive attempt must not destroy a
+							# working configuration (e.g. one installed by a
+							# preset): restore the previous file and reapply it.
+							if [[ -n "${WIFI_PREV_FILE}" ]]; then
+								restore_netplan_file "${WIFI_PREV_FILE}" "${_f}" \
+									|| echo "Error: check /etc/netplan by hand; the previous Wi-Fi configuration is in the kept backup." >&2
+							else
+								rm -f -- "${_f}"
+							fi
+							netplan apply || echo "Error: netplan apply failed while restoring the previous Wi-Fi configuration." >&2
+							systemctl daemon-reload
+							clear_netplan_rollback
+						else
+							if [[ -n "${WIFI_PREV_FILE}" ]]; then
+								rm -f -- "${WIFI_PREV_FILE}"
+							fi
+							clear_netplan_rollback
+						fi
+
+				fi # detected or not detected wireless network
+			fi
+			echo ""
+		fi
+	fi
+
+	# Grab IP once again if not found
+	sleep 3
+	[[ -z "$PUBLIC_IP" && -n "$WIFI_DEVICE" ]] && PUBLIC_IP=$(curl --max-time 5 -s https://ipinfo.io/ip)
+
+	# Call the geolocation API and capture the output. The request carries
+	# this machine's public IP, so it goes over an authenticated (https)
+	# endpoint; the manual country-code fallback below still applies.
+	# .timezone is an object, so the id field is what timedatectl consumes;
+	# every field answers an empty string when the API cannot supply it.
+	RES=$(
+		curl --max-time 5 -s "https://ipwho.is/${PUBLIC_IP}" |
+			jq -r '"\(.timezone.id // ""),\(.country // ""),\(.country_code // "")"'
+	)
+
+
+	TZDATA=$(echo "${RES}" | cut -d"," -f1)
+	CCODE=$(echo "${RES}" | cut -d"," -f3 | xargs)
+
+	# Missing fields answer as empty strings above; an empty timezone must
+	# reach neither timedatectl nor the locale-gen run, which without a
+	# usable argument compiles every locale in locale.gen.
+	[[ -z "${TZDATA}" ]] && unset TZDATA CCODE
+
+	# Detection can also be refused or answered too late. Offer manual entry
+	# so configuration still happens on first login; an empty answer keeps
+	# the skip path below. An explicit PRESET_LOCALE makes the prompt
+	# unnecessary.
+	if [[ -z "${CCODE:-}" && -z "${PRESET_LOCALE:-}" ]]; then
+
+		while true; do
+			read -r -p "Location could not be detected. Enter your country code (e.g. US), or press Enter to skip: " response
+			response="${response^^}"
+			if [[ -z "${response}" ]]; then
+				break
+			elif [[ "${response}" =~ ^[A-Z]{2}$ ]]; then
+				CCODE="${response}"
+				break
+			fi
+			echo "Please enter a two-letter country code, or press Enter to skip."
+		done
+	fi
+
+	unset response
+	while [[ ! "${response}" =~ ^(Y|y|N|n)$ ]]; do
+		if [ -z "${SET_LANG_BASED_ON_LOCATION}" ] && [ -n "${TZDATA}" ];then
+			echo -e "Detected timezone: \x1B[92m$TZDATA\x1B[0m"
+			echo ""
+			read -r -p "Set user language based on your location? [Y/n] " response
+			response=${response:-Y}
+		else
+			response=$SET_LANG_BASED_ON_LOCATION
+			break
+		fi
+	done
+	# change it only if we have a match and if we agree; declining applies to
+	# location-derived settings only, explicit presets below still apply
+	if [[ "${response}" =~ ^(N|n)$ ]]; then
+		unset CCODE TZDATA
+	fi
+
+	# Explicit presets resolve before geolocation: detection failing must
+	# not ignore PRESET_LOCALE or PRESET_TIMEZONE.
+	if [[ -n "${PRESET_LOCALE:-}" ]]; then
+		LOCALES="${PRESET_LOCALE}"
+	elif [[ -n "${CCODE:-}" ]]; then
+		LOCALES=$(grep territory /usr/share/i18n/locales/* | grep _"$CCODE" | cut -d ":" -f 1 | cut -d "/" -f 6 |
+			xargs -I{} grep {} /usr/share/i18n/SUPPORTED | grep "UTF-8$" | cut -d " " -f 1)
+		# UTF8 is not present everywhere so check again in case it returns empty value
+		[[ -z "$LOCALES" ]] && LOCALES=$(grep territory /usr/share/i18n/locales/* | grep _"$CCODE" | cut -d ":" -f 1 | cut -d "/" -f 6 |
+			xargs -I{} grep {} /usr/share/i18n/SUPPORTED | cut -d " " -f 1)
+	else
+		LOCALES=""
+	fi
+
+	if [[ -n "${PRESET_TIMEZONE:-}" ]]; then
+		TZDATA="${PRESET_TIMEZONE}"
+	fi
+
+	# Without a usable region, preset, or detected timezone nothing can be
+	# configured. Skip the setup entirely: the rewrites below would empty
+	# the default locale, uncomment every entry in locale.gen, and leave
+	# locale-gen compiling the whole supported set on low-memory boards.
+	# Record the pending state so the MOTD warns only about machines that
+	# really kept the defaults.
+	if [[ -z "${LOCALES:-}" && -z "${TZDATA:-}" ]]; then
+		echo ""
+		echo "Timezone and locale setup skipped because no usable region was detected."
+		echo "Configure them later with 'armbian-config' (Personal -> Timezone/Locale), or:"
+		echo "    timedatectl set-timezone <Area/Location>"
+		echo "    locale-gen <locale>; update-locale LANG=<locale>"
+		mark_timezone_locale_pending
+		return 0
+	fi
+
+	readarray -t options <<< "${LOCALES}"
+
+	if [ -z "${PRESET_LOCALE}" ];then
+		# when having more locales, prompt for choosing one
+		if [[ "${#options[@]}" -gt 1 ]]; then
+			options+=("Skip generating locales")
+			echo -e "\nAt your location, more locales are possible:\n"
+			PS3='Please enter your choice:'
+			select opt in "${options[@]}"; do
+				if [[ " ${options[*]} " == *" ${opt} "* ]]; then
+					LOCALES=${opt}
+					break
+				fi
+			done
+		fi
+	fi
+
+	LOCALE_SKIPPED=0
+	if [[ "${LOCALES:-}" == *Skip* ]]; then
+		echo ""
+		echo "Locale generation skipped as requested."
+		LOCALES=""
+		LOCALE_SKIPPED=1
+	fi
+
+	# Timezone: an explicit preset wins, then the detected value; tzselect
+	# runs only when the locale choice kept the run going (same prompt
+	# surface as before) and nothing was detected or preset.
+	if [[ -z "${PRESET_TIMEZONE:-}" && -z "${TZDATA:-}" && "${LOCALE_SKIPPED}" == 0 ]]; then
+		TZDATA=$(tzselect | tail -1)
+		echo ""
+	fi
+
+	TIMEZONE_SET=""
+	if [[ -n "${TZDATA:-}" ]]; then
+		# The step stays best-effort (it runs after the root password and
+		# the account already changed), but a failed set must not count as
+		# configured: the pending marker below stays so the MOTD notice
+		# keeps advertising the setup.
+		if timedatectl set-timezone "${TZDATA}"; then
+			TIMEZONE_SET=1
+			dpkg-reconfigure --frontend=noninteractive tzdata > /dev/null 2>&1
+		else
+			echo -e "\n\e[0;31mError:\e[0m setting the timezone to '${TZDATA}' failed; the pending-setup notice stays active." >&2
+			TIMEZONE_SET=0
+		fi
+	fi
+
+	if [[ -n "${LOCALES:-}" ]]; then
+		# generate locales first (atomic write for locale.gen): only a
+		# successful generation may update the system default and the user
+		# startup files
+		local _f="/etc/locale.gen"
+		if sed 's/# '"${LOCALES}"'/'"${LOCALES}"'/' "${_f}" > "${_f}.tmp"; then
+			atomic_write "${_f}.tmp" "${_f}" || return 1
+		else
+			rm -f "${_f}.tmp"
+			return 1
+		fi
+		echo -e "Generating locales: \x1B[92m${LOCALES}\x1B[0m"
+		if ! locale-gen "${LOCALES}" > /dev/null 2>&1; then
+			echo -e "\n\e[0;31mError:\e[0m generating locale '${LOCALES}' failed; setup will resume on the next login." >&2
+			return 1
+		fi
+
+		# change default locales (atomic write)
+		_f="/etc/default/locale"
+		# A trixie layout can ship this path as a compatibility symlink to
+		# /etc/locale.conf. atomic_write renames its staged file over the
+		# path, which would replace the link and leave the canonical file
+		# stale; resolve the link and update the file it points at.
+		local _real=""
+		if [[ -L "${_f}" ]]; then
+			_real="$(readlink -f -- "${_f}" 2> /dev/null)" || _real=""
+			[[ -n "${_real}" ]] && _f="${_real}"
+		fi
+		if sed "s/=.*/=$(echo ${LOCALES} | cut -d" " -f1)/g" "${_f}" > "${_f}.tmp"; then
+			atomic_write "${_f}.tmp" "${_f}" || return 1
+		else
+			rm -f "${_f}.tmp"
+			return 1
+		fi
+
+		# setting detected locales only for user (idempotent); the account
+		# may exist from a resumed run and own entries in its home, so the
+		# staging file is created with a fresh unpredictable name (mktemp)
+		# and the rename never writes through a user-controlled symlink
+		for rcfile in /home/"$RealUserName"/.bashrc /home/"$RealUserName"/.xsessionrc; do
+			if [[ -L "$rcfile" ]]; then
+				echo -e "\n\e[0;31mError:\e[0m refusing to write through symlink $rcfile." >&2
+				return 1
+			fi
+			if [[ ! -e "$rcfile" ]]; then
+				# Create empty file with proper ownership before appending; leave
+				# ownership alone if the file already exists (user may have customized).
+				touch -- "$rcfile"
+				chown -- "$RealUserName":"$RealUserName" "$rcfile"
+			fi
+			if ! grep -q "^export LC_ALL=$LOCALES" "$rcfile" 2>/dev/null; then
+				local rc_tmp
+				rc_tmp=$(mktemp "${rcfile}.tmp.XXXXXXXX") || return 1
+				if ! {
+					cat -- "$rcfile"
+					echo "export LC_ALL=$LOCALES"
+					echo "export LANG=$LOCALES"
+					echo "export LANGUAGE=$LOCALES"
+				} > "${rc_tmp}"; then
+					rm -f -- "${rc_tmp}"
+					return 1
+				fi
+				atomic_write "${rc_tmp}" "$rcfile" "" "$RealUserName:$RealUserName" || return 1
+			fi
+		done
+
+	fi
+
+	# Settle the MOTD pending state based on what was actually configured
+	# above.
+	settle_timezone_locale_pending
+}
+
+add_profile_sync_settings() {
+	if [[ ! -f /usr/bin/psd ]]; then
+		return 0
+	fi
+
+	/usr/bin/psd > /dev/null 2>&1
+	config_file="${HOME}/.config/psd/psd.conf"
+	if [ -f "${config_file}" ]; then
+		# test for overlayfs
+		sed -i 's/#USE_OVERLAYFS=.*/USE_OVERLAYFS="yes"/' "${config_file}"
+		case $(/usr/bin/psd p 2> /dev/null | grep Overlayfs) in
+			*active*)
+				echo -e "\nConfigured profile sync daemon with overlayfs."
+				;;
+			*)
+				echo -e "\nConfigured profile sync daemon."
+				sed -i 's/USE_OVERLAYFS="yes"/#USE_OVERLAYFS="no"/' "${config_file}"
+				;;
+		esac
+	fi
+	systemctl --user enable psd.service > /dev/null 2>&1
+	systemctl --user start psd.service > /dev/null 2>&1
+}
+
+mark_home_complete() {
+	# Durable completion record for the skeleton copy of a home: useradd
+	# --create-home creates the user-owned directory before copying the
+	# skeleton, so ownership alone cannot tell an interrupted copy from a
+	# finished one.
+	local user=$1
+	local complete="${MPWRD_STATE_DIR}/firstlogin-home-${user}"
+	local tmp
+	[[ -d "${MPWRD_STATE_DIR}" ]] || mkdir -p "${MPWRD_STATE_DIR}" || return 1
+	tmp=$(mktemp "${MPWRD_STATE_DIR}/firstlogin-home-${user}.tmp.XXXXXXXX") || return 1
+	if printf '%s\n' "${user}" > "${tmp}" \
+		&& atomic_write "${tmp}" "${complete}" 644 root:root; then
+		return 0
+	fi
+	rm -f -- "${tmp}"
+	return 1
+}
+
+repair_home_if_incomplete() {
+	# A prior run can stop between account creation and a complete, user-
+	# owned home. A directory that is missing or not owned by the user
+	# gets the full skeleton copy and ownership repair; a user-owned
+	# directory without a completion record may be an interrupted
+	# useradd --create-home, so its missing skeleton entries are copied
+	# without clobbering anything already there. The record is written
+	# only after the home is complete, and success is reported only after
+	# every operation succeeded.
+	local user=$1 entry
+	local home="/home/${user}"
+	local complete="${MPWRD_STATE_DIR}/firstlogin-home-${user}"
+	if [[ ! -d "${home}" ]]; then
+		mkdir -p -- "${home}" || return 1
+	fi
+	if [[ "$(stat -c %U -- "${home}" 2> /dev/null)" != "${user}" ]]; then
+		cp -r /etc/skel/. "${home}/" 2> /dev/null || return 1
+		chown -R "${user}:${user}" "${home}" || return 1
+		echo -e "Repaired missing or incomplete home directory for \e[0;92m${user}\e[0m."
+	elif [[ ! -f "${complete}" ]]; then
+		for entry in /etc/skel/.[!.]* /etc/skel/..?* /etc/skel/*; do
+			[[ -e "${entry}" ]] || continue
+			if [[ ! -e "${home}/${entry##*/}" ]]; then
+				cp -r -- "${entry}" "${home}/" 2> /dev/null || return 1
+			fi
+		done
+	fi
+	[[ -f "${complete}" ]] && return 0
+	mark_home_complete "${user}" || return 1
+	return 0
+}
+
+add_user() {
+	read -r -t 0 _
+	REPEATS=3
+
+	# Power-loss re-run: an account created by an earlier run of this
+	# procedure is recorded durably under /var/lib/mpwrd. Only that record
+	# authorizes reusing an existing account; anything else (root, system
+	# users, an account baked into an image) must not have its credentials,
+	# groups or home touched by first login.
+	local recovery_user=""
+	if [[ -r "${FIRSTLOGIN_USER_RECORD}" ]]; then
+		recovery_user=$(head -n 1 "${FIRSTLOGIN_USER_RECORD}" 2> /dev/null | tr -d '[:space:]')
+	fi
+
+	local existing_user
+	existing_user=$(awk -F: '$3 >= 1000 && $1 != "nobody" {print $1; exit}' /etc/passwd)
+	if [ -n "${existing_user}" ]; then
+		if [[ -z "${recovery_user}" || "${existing_user}" != "${recovery_user}" ]]; then
+			echo -e "\n\e[0;31mError:\e[0m existing account '${existing_user}' was not created by this setup. First login will not modify it."
+			echo "Log in as root and remove /root/.not_logged_in_yet to skip setup, or remove the account to retry."
+			return 1
+		fi
+		RealUserName="${existing_user}"
+		username="${existing_user}"
+		# The record can also lag an interrupted home creation; the repair
+		# branch below reruns copy and ownership until both succeeded.
+		echo -e "Detected existing user \e[0;92m$RealUserName\x1B[0m from previous setup, reusing."
+	else
+		# Stale record without an account: the creation never happened.
+		rm -f -- "${FIRSTLOGIN_USER_RECORD}"
+	while [ -f "/root/.not_logged_in_yet" ]; do
+		[[ -z "${PRESET_USER_NAME}" ]] && echo -e "\nPlease provide a username (eg. your first name): \c"
+		if [ -z "$PRESET_USER_NAME" ];then
+			read -r -e username
+		else
+			username="$PRESET_USER_NAME"
+		fi
+		if ! grep '^[a-zA-Z][a-zA-Z0-9]*$' <<< "$username" > /dev/null; then
+			echo -e "\n\x1B[91mError\x1B[0m: illegal characters in username"
+			return
+		fi
+
+		RealUserName="$(echo "$username" | tr '[:upper:]' '[:lower:]' | tr -d -c '[:alnum:]')"
+		[ -z "$RealUserName" ] && return
+		if [[ "${RealUserName}" == "root" ]]; then
+			# root always exists; entering it here would run the new-user
+			# password operation against root.
+			echo -e "\n\e[0;91mError\e[0m: 'root' cannot be used; root credentials are configured in the previous step."
+			if [ -n "$PRESET_USER_NAME" ]; then
+				return 1
+			fi
+			continue
+		fi
+		if ! id "$RealUserName" > /dev/null 2>&1; then
+			# Record the intended account before creating it: an interruption
+			# between useradd and the end of setup must resume as recovery,
+			# not as a collision with an unknown account. The record is
+			# staged with a fresh name and installed atomically before
+			# useradd runs -- a plain printf can lose the record to a power
+			# cut while the account row it precedes persists, and the next
+			# run would then refuse the account it created.
+			mkdir -p "${MPWRD_STATE_DIR}" || return 1
+			local record_tmp
+			record_tmp=$(mktemp "${FIRSTLOGIN_USER_RECORD}.tmp.XXXXXXXX") || return 1
+			if printf '%s\n' "${RealUserName}" > "${record_tmp}" \
+				&& atomic_write "${record_tmp}" "${FIRSTLOGIN_USER_RECORD}" 644 root:root; then
+				break
+			fi
+			rm -f -- "${record_tmp}"
+			return 1
+		else
+			# Existing account without a matching recovery record: never
+			# modify it. This covers root, system users, and accounts that
+			# were not created by first login.
+			echo -e "Username \e[0;31m$RealUserName\x1B[0m already exists on the system."
+			if [ -n "$PRESET_USER_NAME" ]; then
+				return 1
+			fi
+		fi
+	done
+	fi
+
+
+	# Set default user login icon
+	set_user_icon "$RealUserName"
+
+	while [ -f "/root/.not_logged_in_yet" ]; do
+		if [ -z "$PRESET_USER_PASSWORD" ];then
+			read_password "Create user ($username)"
+			echo ""
+		else
+			password="$PRESET_USER_PASSWORD"
+		fi
+		first_input="$password"
+		if [ -z "$PRESET_USER_PASSWORD" ];then
+			read_password "Repeat user ($username)"
+			echo ""
+		else
+			password="$PRESET_USER_PASSWORD"
+		fi
+		second_input="$password"
+		if [[ "$first_input" == "$second_input" && -n "$first_input" ]]; then
+			# minimal images might not have this
+			if command -v cracklib-check > /dev/null 2>&1; then
+				result="$(cracklib-check <<< "$password")"
+				okay="$(awk -F': ' '{ print $2}' <<< "$result")"
+				if [[ "$okay" != "OK" ]]; then
+					echo -e "\n\e[0;31mWarning:\x1B[0m Weak password, $okay \b!"
+				fi
+			fi
+			if [ -z "$PRESET_DEFAULT_REALNAME" ];then
+				echo -e ""
+				read -r -e -p "Please provide your real name: " -i "${RealUserName^}" RealName
+			else
+				RealName="$PRESET_DEFAULT_REALNAME"
+			fi
+
+			# Skip user creation if already exists (power-loss re-run). If the user
+			# exists but home is missing or not owned by them (skeleton copy or
+			# ownership repair interrupted), retry both so the user can log in.
+			if ! id "$RealUserName" > /dev/null 2>&1; then
+				# useradd (Essential, from passwd) instead of adduser (optional on
+				# Debian forky+, absent from minimal images). --user-group mirrors
+				# adduser's per-user group; --create-home copies /etc/skel; login shell
+				# comes from SHELL_PATH (set_shell ran first). Password is disabled here
+				# and set right below, same as adduser --disabled-password.
+				# A failure that still left the account row keeps the recovery
+				# record, so the next run resumes instead of colliding with it.
+				useradd --create-home --home-dir /home/"$RealUserName" --shell "$SHELL_PATH" \
+					--comment "$RealName" --user-group "$RealUserName" \
+					|| { id "$RealUserName" > /dev/null 2>&1 || rm -f -- "${FIRSTLOGIN_USER_RECORD}"; return 1; }
+				# useradd already copied the skeleton: record completion so a
+				# later recovery can tell an interrupted copy from a finished
+				# home.
+				mark_home_complete "${RealUserName}" || return 1
+			elif ! repair_home_if_incomplete "$RealUserName"; then
+				return 1
+			fi
+
+			# download and add SSH key if defined
+			if [[ -n "${PRESET_USER_KEY}" ]]; then
+				local _f="/home/$RealUserName/.ssh/authorized_keys"
+				if [[ -L "/home/$RealUserName/.ssh" ]]; then
+					echo -e "\n\e[0;31mError:\e[0m refusing to use symlink /home/$RealUserName/.ssh." >&2
+					return 1
+				fi
+				mkdir -p /home/"$RealUserName"/.ssh/ || return 1
+				chown "$RealUserName:$RealUserName" /home/"$RealUserName"/.ssh/ || return 1
+				chmod 700 /home/"$RealUserName"/.ssh/ || return 1
+				fetch_authorized_keys "${PRESET_USER_KEY}" "${_f}" "$RealUserName:$RealUserName" || return 1
+			fi
+
+			# first_input is non-empty here (empty entries are rejected
+			# below); a failed passwd must not continue setup with the old
+			# password or a locked account. Check the attempt limit before
+			# retrying: `continue` skips the check at the loop's bottom, so
+			# an unchecked decrement here would retry forever.
+			if ! (
+				echo "$first_input"
+				echo "$second_input"
+			) | passwd "$RealUserName" > /dev/null 2>&1; then
+				echo -e "\n\e[0;31mError:\e[0m failed to set the password for ${RealUserName}. Try again [${REPEATS}]."
+				REPEATS=$((REPEATS - 1))
+				[[ "$REPEATS" -eq 0 ]] && { echo -e "\n\e[0;31mError:\e[0m too many attempts; setup will resume on the next login." >&2; exit 1; }
+				continue
+			fi
+
+			# Pre-create docker group to ensure user membership is set up before Docker installation.
+			# (docker-ce package creates this group automatically during postinst, but we create it early
+			# to guarantee group membership is ready immediately after user creation.)
+			if ! getent group docker >/dev/null; then
+				if ! groupadd --system docker 2>/dev/null; then
+					echo "Warning: Failed to create docker group" >&2
+				fi
+			fi
+			for additionalgroup in sudo netdev audio video disk tty users games dialout plugdev input bluetooth systemd-journal ssh render docker; do
+				usermod -aG "${additionalgroup}" "${RealUserName}" 2> /dev/null
+			done
+
+			# fix for gksu in Xenial; replace a planted symlink, never write
+			# through it
+			[[ -L "/home/$RealUserName/.Xauthority" ]] && rm -f -- "/home/$RealUserName/.Xauthority"
+			touch /home/"$RealUserName"/.Xauthority
+			chown "$RealUserName":"$RealUserName" /home/"$RealUserName"/.Xauthority
+
+			RealName="$(awk -F":" "/^${RealUserName}:/ {print \$5}" < /etc/passwd | cut -d',' -f1)"
+			[ -z "$RealName" ] && RealName="$RealUserName"
+			echo -e "\nDear \e[0;92m${RealName}\x1B[0m, your account \e[0;92m${RealUserName}\x1B[0m has been created and is sudo enabled."
+			echo -e "Please use this account for your daily work from now on.\n"
+			# .not_logged_in_yet is NOT deleted here - moved to end of script
+			# to ensure all subsequent configuration (timezone, SSH, desktop)
+			# completes before marking firstlogin as done
+			# set up profile sync daemon on desktop systems
+			if command -v psd > /dev/null 2>&1; then
+				# Grant psd-overlay-helper NOPASSWD via a sudoers drop-in (atomic write).
+				# Using /etc/sudoers.d/ avoids touching /etc/sudoers directly: power-loss
+				# recovery is simply "no drop-in" → re-run recreates it, and there is no
+				# need to restore or validate any dist version of /etc/sudoers.
+				local _f="/etc/sudoers.d/armbian-firstlogin-psd"
+				if echo "${RealUserName} ALL=(ALL) NOPASSWD: /usr/bin/psd-overlay-helper" > "${_f}.tmp"; then
+					atomic_write "${_f}.tmp" "${_f}" 440 || return 1
+				else
+					rm -f "${_f}.tmp"
+					return 1
+				fi
+				[[ -L "/home/${RealUserName}/.activate_psd" ]] && rm -f -- "/home/${RealUserName}/.activate_psd"
+				touch /home/"${RealUserName}"/.activate_psd
+				chown "$RealUserName":"$RealUserName" /home/"${RealUserName}"/.activate_psd
+			fi
+			break
+		elif [[ -z "$first_input" ]]; then
+			# Two empty inputs must never remove password protection (the
+			# match branch above requires a non-empty entry).
+			echo -e "Rejected - password cannot be empty. Try again [${REPEATS}]."
+			REPEATS=$((REPEATS - 1))
+		else
+			# Any remaining combination is a mismatch (including an empty
+			# repeat), and must consume an attempt like any other rejection.
+			echo -e "Rejected - \e[0;31mpasswords do not match.\x1B[0m Try again [${REPEATS}]."
+			REPEATS=$((REPEATS - 1))
+		fi
+		[[ "$REPEATS" -eq 0 ]] && { echo -e "\n\e[0;31mError:\e[0m too many attempts; setup will resume on the next login." >&2; exit 1; }
+	done
+
+}
+
+set_user_icon() {
+    local U="$1"
+    local ICON_SRC="/usr/share/armbian/armbian-user-icon.png"
+    local ICON_DST="/var/lib/AccountsService/icons/$U"
+    local META="/var/lib/AccountsService/users/$U"
+
+    # If the icon doesn't exist, do nothing.
+    [ -f "$ICON_SRC" ] || return 0
+
+    mkdir -p /var/lib/AccountsService/icons /var/lib/AccountsService/users
+
+    # Copy icon
+    install -m 0644 "$ICON_SRC" "$ICON_DST"
+
+    # Write AccountsService metadata
+	cat <<- EOF > "$META"
+	[User]
+	Icon=$ICON_DST
+	SystemAccount=false
+	EOF
+    chown root:root "$ICON_DST" "$META"
+    chmod 0644 "$ICON_DST" "$META"
+}
+
+
+firstlogin_active=0
+if [[ -f /root/.not_logged_in_yet ]] && tty -s; then
+
+	# Normalize line endings and syntax-check before anything sources the
+	# file: a CRLF preset would otherwise smuggle a carriage return into
+	# the preset URL read below.
+	sed -i $'s/\r$//' /root/.not_logged_in_yet
+	if ! bash -n /root/.not_logged_in_yet; then
+		echo -e "\n\e[0;31mError:\e[0m /root/.not_logged_in_yet is not valid shell syntax. Fix or remove it." >&2
+		exit 1
+	fi
+
+	. /root/.not_logged_in_yet
+	firstlogin_active=1
+
+	# override configuration from URL
+	if [[ -n "${PRESET_CONFIGURATION}" ]]; then
+		if ! fetch_preset_configuration "${PRESET_CONFIGURATION}"; then
+			exit 1
+		fi
+		. /root/.not_logged_in_yet
+	fi
+
+	do_firstrun_automated_network_configuration || exit 1
+
+
+	# disable autologin (remove both generic and tty-specific paths)
+	rm -f /etc/systemd/system/getty@.service.d/override.conf
+	rm -f /etc/systemd/system/getty@tty1.service.d/override.conf
+	rm -f /etc/systemd/system/serial-getty@.service.d/override.conf
+	rm -f /etc/systemd/system/serial-getty@ttyGS0.service.d/override.conf
+	systemctl daemon-reload
+
+	declare desktop_dm="none"
+	declare -i request_console_logout=0
+
+	if [[ -f /usr/bin/sddm ]]; then
+		desktop_dm="sddm"
+	fi
+	if [[ -f /usr/sbin/lightdm ]]; then
+		desktop_dm="lightdm"
+	fi
+	if [[ -f /usr/sbin/gdm3 ]]; then
+		desktop_dm="gdm3"
+	fi
+
+	echo -e "\nWaiting for system to finish booting ..."
+	systemctl is-system-running --wait > /dev/null
+
+	# enable networkManager-wait-online.service
+	# When NM is used the NetworkManager-wait-online.service must be enabled so that network-online.target is not reached until
+	# NetworkManager has brought up all the interfaces. Service units that require the network to be up before starting rely
+	# on network-online.target working correctly otherwise they will likely fail on boot
+	# Same goes for systemd-networkd stack
+	# https://github.com/armbian/build/issues/7896
+	if
+		systemctl is-enabled --quiet NetworkManager &&
+		! systemctl is-enabled --quiet NetworkManager-wait-online
+	then
+		systemctl enable NetworkManager-wait-online
+		# @TODO: determine if there is any value in starting it now
+		echo "Waiting for network startup to complete..."
+		systemctl start NetworkManager-wait-online
+	fi
+
+	if
+		systemctl is-enabled --quiet systemd-networkd &&
+		! systemctl is-enabled --quiet systemd-networkd-wait-online
+	then
+		systemctl enable systemd-networkd-wait-online
+		# @TODO: determine if there is any value in starting it now
+		echo "Waiting for network startup to complete..."
+		systemctl start systemd-networkd-wait-online
+	fi
+
+	# Enable HiDPI support only if the framebuffer size is detectable
+	FB_VIRTUAL_SIZE="/sys/class/graphics/fb0/virtual_size"
+	HIDPI_THRESHOLD="1920"
+	if [[ -r "$FB_VIRTUAL_SIZE" ]]; then
+		fb_virtual_width=$(cut -d, -f1 < "$FB_VIRTUAL_SIZE" 2>/dev/null)
+		if [[ "$fb_virtual_width" =~ ^[0-9]+$ && "$fb_virtual_width" -gt "${HIDPI_THRESHOLD}" ]]; then
+			# Enable HiDPI in LightDM slick-greeter
+			if [[ -f /etc/lightdm/slick-greeter.conf ]]; then
+				if ! grep -q "^enable-hidpi *= *on" /etc/lightdm/slick-greeter.conf; then
+					echo "enable-hidpi = on" >> /etc/lightdm/slick-greeter.conf
+				fi
+			fi
+
+			# Set XFCE scaling factor in skeleton config
+			XFCE_XSETTINGS="/etc/skel/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml"
+			if [[ -f "$XFCE_XSETTINGS" ]]; then
+				sed -i 's|\(<property name="WindowScalingFactor" type="int" value="\)[^"]*\(">\)|\12\2|' "$XFCE_XSETTINGS"
+			fi
+
+			# Set a larger console font for framebuffer
+			if [[ -f /usr/share/consolefonts/Uni3-TerminusBold32x16.psf.gz ]]; then
+				setfont /usr/share/consolefonts/Uni3-TerminusBold32x16.psf.gz
+			fi
+		fi
+	fi
+
+	clear
+
+	# In case VENDORPRETTYNAME is defined, display that
+	[[ -n "${VENDORPRETTYNAME}" ]] && VENDOR="$VENDORPRETTYNAME"
+	echo -e "Welcome to \e[1m\e[97m${VENDOR}\x1B[0m! \n"
+	echo -e "Documentation: \e[1m\e[92m${VENDORDOCS}\x1B[0m | Community support: \e[1m\e[92m${VENDORSUPPORT}\x1B[0m\n"
+
+	echo "" # empty line
+
+	# Try to get the local IP address (script halts until IP was found or x retries were done)
+	get_local_ip_addr
+
+	if systemctl is-active --quiet armbian-web-config.service; then
+		WEB_SSID="$(cat /etc/hostname)-armbiansetup"
+		echo -e "\n\e[1m\e[96mWeb Configuration Available!\x1B[0m"
+		echo -e "Connect to Wi-Fi SSID: \e[1m\e[92m${WEB_SSID}\x1B[0m"
+		echo -e "Then open \e[1mhttp://10.42.0.1\x1B[0m in your browser"
+		echo -e "Or continue with CLI setup below...\n"
+	fi
+
+	[[ -z "$PRESET_ROOT_PASSWORD" ]] && echo "" # empty line
+
+	REPEATS=3
+	while [ -f "/root/.not_logged_in_yet" ]; do
+		. /root/.not_logged_in_yet
+		if [ -z "$PRESET_ROOT_PASSWORD" ];then
+			read_password "Create root"
+		else
+			# allow automated install also in interactive session
+			#if [ "$(who am i | awk '{print $2}')" != "tty1" ];then
+			#	exit
+			#fi
+			password="$PRESET_ROOT_PASSWORD"
+			# download SSH key if defined
+			if [[ -n "${PRESET_ROOT_KEY}" ]]; then
+				mkdir -p /root/.ssh/
+				fetch_authorized_keys "${PRESET_ROOT_KEY}" "/root/.ssh/authorized_keys" "root:root" || exit 1
+			fi
+		fi
+
+
+		# Get current session identifiers
+		current_tty=$(tty | sed 's:/dev/::')  # e.g., "tty1"
+		current_pid=$$
+
+		# Kill ONLY other active root SHELL sessions (not login processes)
+		ps -u root -o pid,tty,comm |
+		  awk -v me="$current_tty" -v mypid="$current_pid" '
+		    NR>1 && $2 != "?" && $2 != me && $1 != mypid && $3 ~ /sh$/ {
+		      print $1
+		    }' |
+		  xargs --no-run-if-empty kill -9
+
+		# enable motd
+		chmod +x /etc/update-motd.d/*
+
+		first_input="$password"
+		if [ -z "$PRESET_ROOT_PASSWORD" ];then
+			echo ""
+			read_password "Repeat root"
+			echo ""
+		else
+			password="$PRESET_ROOT_PASSWORD"
+		fi
+		second_input="$password"
+		if [[ "$first_input" == "$second_input" && -n "$first_input" ]]; then
+			# minimal might not have this
+			if command -v cracklib-check > /dev/null 2>&1; then
+				result="$(cracklib-check <<< "$password")"
+				okay="$(awk -F': ' '{ print $2}' <<< "$result")"
+				if [[ "$okay" != "OK" ]]; then
+					echo -e "\n\e[0;31mWarning:\x1B[0m Weak password, $okay \b!"
+				fi
+			fi
+			if (
+				echo "$first_input"
+				echo "$second_input"
+			) | passwd root > /dev/null 2>&1; then
+				break
+			fi
+			# passwd failed: do not continue with the old password or a
+			# locked account. A preset run must stop instead of spinning.
+			echo -e "\n\e[0;31mError:\e[0m failed to set the root password. Try again [${REPEATS}]."
+			if [ -n "$PRESET_ROOT_PASSWORD" ]; then
+				exit 1
+			fi
+			REPEATS=$((REPEATS - 1))
+		elif [[ -z "$first_input" ]]; then
+			# Empty entries never reach passwd; keep the root password.
+			echo -e "Rejected - password cannot be empty. Try again [${REPEATS}]."
+			REPEATS=$((REPEATS - 1))
+		else
+			# Any remaining combination is a mismatch (including an empty
+			# repeat), and must consume an attempt like any other rejection:
+			# an uncounted rejection would prompt forever.
+			echo -e "Rejected - \e[0;31mpasswords do not match.\x1B[0m Try again [${REPEATS}]."
+			REPEATS=$((REPEATS - 1))
+		fi
+		[[ "$REPEATS" -eq 0 ]] && { echo -e "\n\e[0;31mError:\e[0m too many attempts; setup will resume on the next login." >&2; exit 1; }
+	done
+
+
+	# display support status
+	if [ "$IMAGE_TYPE" != "nightly" ]; then
+		if [[ "$BRANCH" == "edge" ]]; then
+			echo -e "\nSupport status: \e[0;31mcommunity support\x1B[0m (edge kernel branch)"
+		elif [[ "$DISTRIBUTION_STATUS" != "supported" ]]; then
+			echo -e "\nSupport status: \e[0;31mcommunity support\x1B[0m (unsupported userspace)"
+		elif [[ "$BOARD_TYPE" != "conf" ]]; then
+			echo -e "\nSupport status: \e[0;31mcommunity support\x1B[0m (looking for a dedicated maintainer)"
+		fi
+	else
+
+		echo -e "\e[0;31m\nDeveloper Preview Build\x1B[0m\n"
+		echo -e "This Armbian image was generated automatically for development and testing purpose."
+		echo -e "It may include unfinished features or unstable components.\n"
+		echo -e "If you are not here to report issues or just test it, \e[0;31mplease do not use this image in production.\x1B[0m"
+		echo -e "Expect things to change — or even break — as improvements are made."
+
+	fi
+
+	# ask user to select shell
+	set_shell || exit 1
+
+	if [ -f "/root/.not_logged_in_yet" ]; then
+		[[ -z "${PRESET_USER_NAME}" ]] && echo -e "\nCreating a new user account. Press <Ctrl-C> to abort"
+		[[ "${desktop_dm}" != "none" ]] && echo -e "\n\e[0;31mDesktop environment will not be enabled if you abort the new user creation\x1B[0m"
+		add_user
+		if [[ $? -ne 0 || -z "${RealUserName:-}" ]]; then
+			echo -e "\nUser creation failed. Retrying on next login."
+			exit 1
+		fi
+	fi
+
+	# ask user to select automated locales or not
+	set_timezone_and_locales || exit 1
+
+	if [[ ${USER_SHELL} == zsh ]]; then
+		printf "\nYou selected \e[0;91mZSH\x1B[0m as your default shell. If you want to use it right away, please logout and login! \n\n"
+	fi
+
+	# re-enable passing locale environment via ssh (atomic write), but only
+	# when an SSH server is actually present: an image without one must not
+	# stop first login here, before provisioning
+	if systemctl list-unit-files ssh.service 2> /dev/null | grep -q '^ssh\.service'; then
+		_f="/etc/ssh/sshd_config"
+		if [[ -f "${_f}" ]]; then
+			if sed -E '/^[[:blank:]]*#[[:blank:]]*AcceptEnv[[:blank:]]+LANG/ s/^[[:blank:]]*#[[:blank:]]*//' "${_f}" > "${_f}.tmp"; then
+				atomic_write "${_f}.tmp" "${_f}" || exit 1
+			else
+				rm -f "${_f}.tmp"
+				exit 1
+			fi
+		fi
+		# Restart ssh.service; on failure preserve /root/.not_logged_in_yet so
+		# firstlogin reruns for recovery. Unlike reload, restart succeeds on an
+		# inactive unit, so this does not loop on a fresh image.
+		systemctl restart ssh.service || exit 1
+	else
+		echo "SSH server not installed; skipping SSH configuration."
+	fi
+
+
+	# rpardini: hacks per-dm, very much legacy stuff that works by a miracle
+	if [[ "${desktop_dm}" == "lightdm" ]] && [ -n "$RealName" ]; then
+
+		mkdir -p /etc/lightdm/lightdm.conf.d
+		cat <<- EOF > /etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf
+			[Seat:*]
+			autologin-user=$RealUserName
+			autologin-user-timeout=0
+			user-session=xfce
+		EOF
+
+		# Resolve the session once, in the existing precedence order (gnome
+		# first: it has to win over budgie/cinnamon), then apply it to both
+		# files so a future desktop addition cannot change only one of them.
+		# @TODO: remove this, gnome should use gdm3, not lightdm
+		lightdm_session=""
+		[[ -x $(command -v gnome-session) ]] && lightdm_session="ubuntu"
+		[[ -x $(command -v awesome) ]] && lightdm_session="awesome"
+		[[ -x $(command -v budgie-desktop) ]] && lightdm_session="budgie-desktop"
+		[[ -x $(command -v cinnamon) ]] && lightdm_session="cinnamon"
+		[[ -x $(command -v deepin-wm) ]] && lightdm_session="deepin"
+		[[ -x $(command -v icewm-session) ]] && lightdm_session="icewm-session"
+		[[ -x $(command -v i3) ]] && lightdm_session="i3"
+		[[ -x $(command -v startlxde) ]] && lightdm_session="LXDE"
+		[[ -x $(command -v startlxqt) ]] && lightdm_session="lxqt"
+		[[ -x $(command -v mate-wm) ]] && lightdm_session="mate"
+		[[ -x $(command -v sway) ]] && lightdm_session="sway"
+		[[ -x $(command -v xmonad) ]] && lightdm_session="xmonad"
+		if [[ -n "${lightdm_session}" ]]; then
+			sed -i "s/user-session.*/user-session=${lightdm_session}/" \
+				/etc/lightdm/lightdm.conf.d/11-armbian.conf \
+				/etc/lightdm/lightdm.conf.d/22-armbian-autologin.conf
+		fi
+
+
+		ln -sf /lib/systemd/system/lightdm.service /etc/systemd/system/display-manager.service
+
+		if [[ -f /var/run/resize2fs-reboot ]]; then
+			# Let the user reboot now otherwise start desktop environment
+			printf "\n\n\e[0;91mWarning: a reboot is needed to finish resizing the filesystem \x1B[0m \n"
+			printf "\e[0;91mPlease reboot the system now \x1B[0m \n\n"
+		else
+			echo -e "\n\e[1m\e[39mNow starting desktop environment...\x1B[0m\n"
+			sleep 1
+			# A failed start must not pass for success: stop before consuming
+			# autologin state so first login can resume on the next login.
+			if ! service lightdm start 2> /dev/null; then
+				echo -e "\n\e[0;31mError:\e[0m failed to start lightdm; first login will resume on the next login." >&2
+				exit 1
+			fi
+			if [ -f /root/.desktop_autologin ]; then
+				rm /root/.desktop_autologin
+			else
+				systemctl -q enable armbian-disable-autologin.timer
+				systemctl start armbian-disable-autologin.timer
+			fi
+			# Record the logout request; it happens only after provisioning
+			# completed and the marker was removed, at the end of this script.
+			who -la | grep root | grep -q tty1 && request_console_logout=1
+		fi
+
+
+	elif [[ "${desktop_dm}" == "gdm3" ]] && [ -n "$RealName" ]; then
+		# 1st run goes without login
+		mkdir -p /etc/gdm3
+		cat <<- EOF > /etc/gdm3/custom.conf
+			[daemon]
+			AutomaticLoginEnable = true
+			AutomaticLogin = $RealUserName
+		EOF
+
+		ln -sf /lib/systemd/system/gdm3.service /etc/systemd/system/display-manager.service
+
+		if [[ -f /var/run/resize2fs-reboot ]]; then
+			# Let the user reboot now otherwise start desktop environment
+			printf "\n\n\e[0;91mWarning: a reboot is needed to finish resizing the filesystem \x1B[0m \n"
+			printf "\e[0;91mPlease reboot the system now \x1B[0m \n\n"
+		else
+			echo -e "\n\e[1m\e[39mNow starting desktop environment...\x1B[0m\n"
+			sleep 1
+			if ! service gdm3 start 2> /dev/null; then
+				echo -e "\n\e[0;31mError:\e[0m failed to start gdm3; first login will resume on the next login." >&2
+				exit 1
+			fi
+			if [ -f /root/.desktop_autologin ]; then
+				rm /root/.desktop_autologin
+			else
+				(
+					sleep 20
+					sed -i "s/AutomaticLoginEnable.*/AutomaticLoginEnable = false/" /etc/gdm3/custom.conf
+				) &
+			fi
+			# Record the logout request; it happens only after provisioning
+			# completed and the marker was removed, at the end of this script.
+			who -la | grep root | grep -q tty1 && request_console_logout=1
+		fi
+
+	elif [[ "${desktop_dm}" == "sddm" ]] && [ -n "$RealName" ]; then
+
+		# create default sddm config
+		mkdir -p /etc/sddm.conf.d
+
+		if [ ! -e "/etc/sddm.conf.d/armbian.conf" ]; then
+			cat <<- EOF > /etc/sddm.conf.d/armbian.conf
+				[Theme]
+				Current=breeze
+				[General]
+				InputMethod=none
+			EOF
+		fi
+
+		# 1st run goes without login
+		cat <<- EOF > /etc/sddm.conf.d/autologin.conf
+			[Autologin]
+			User=$RealUserName
+		EOF
+		echo -e "\n\e[1m\e[39mNow starting desktop environment via ${desktop_dm}...\x1B[0m\n"
+		if ! systemctl enable --now sddm 2> /dev/null; then
+			echo -e "\n\e[0;31mError:\e[0m failed to start sddm; first login will resume on the next login." >&2
+			exit 1
+		fi
+
+		if [ -f /root/.desktop_autologin ]; then
+				rm /root/.desktop_autologin
+		else
+			# `enable` alone only creates the symlink and does not start the
+			# timer; start it too so temporary autologin is disabled this boot.
+			systemctl -q enable armbian-disable-autologin.timer
+			systemctl start armbian-disable-autologin.timer
+		fi
+		# Record the logout request; it happens only after provisioning
+		# completed and the marker was removed, at the end of this script.
+		who -la | grep root | grep -q tty1 && request_console_logout=1
+
+
+	else
+		# no display manager detected -> clear screen and show motd
+		clear
+		run-parts --lsbsysinit /etc/cron.daily
+		run-parts --lsbsysinit /etc/update-motd.d
+
+		# Display reboot recommendation if necessary
+		if [[ -f /var/run/resize2fs-reboot ]]; then
+			printf "\n\n\e[0;91mWarning: a reboot is needed to finish resizing the filesystem \x1B[0m \n"
+			printf "\e[0;91mPlease reboot the system now \x1B[0m \n\n"
+		fi
+
+	fi
+fi
+
+# Run provisioning script only as part of first login: a completed system
+# (no pending marker) must not re-run the hook on later logins, because a
+# hook with non-idempotent changes would repeat them.
+if [[ "${firstlogin_active}" == 1 && -f /root/provisioning.sh ]]; then
+	if ! . /root/provisioning.sh; then
+		echo -e "\n\e[0;31mError:\e[0m /root/provisioning.sh failed; first login will resume on the next login." >&2
+		exit 1
+	fi
+fi
+
+# All configuration complete - safe to remove firstlogin marker now
+# This must be the last operation to ensure power-loss during any
+# step above will cause firstlogin to re-run on next boot.
+if tty -s; then
+	rm -f /root/.not_logged_in_yet
+	sync -f /root 2>/dev/null || sync
+	# Completing setup logs out of a console session that started a display
+	# manager; provisioning and the marker removal are already durable.
+	[[ "${request_console_logout}" == 1 ]] && exit 0
+fi
