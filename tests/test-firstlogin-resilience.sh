@@ -303,6 +303,34 @@ out=$(sandbox_run '
 ')
 report "interrupt rolls back the active network change" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
+# A restore whose install reports failure must not consume the only copy
+# of the working configuration: the restore is staged, so a failed sync
+# leaves the backup in place even when the rename already happened.
+out=$(sandbox_run '
+	printf "candidate\n" > /etc/netplan/30-wifis-dhcp.yaml
+	printf "previous\n" > /etc/netplan/30-wifis-dhcp.yaml.firstlogin-backup.42
+	register_netplan_rollback "/etc/netplan/30-wifis-dhcp.yaml" "/etc/netplan/30-wifis-dhcp.yaml.firstlogin-backup.42" "" ""
+	AW_ORIG=$(declare -f atomic_write | sed "1s/^.*$/aw_real()/")
+	eval "$AW_ORIG"
+	atomic_write() {
+		local rc
+		aw_real "$@"
+		rc=$?
+		# The rename succeeded; the durability step reports failure.
+		if [[ "${2:-}" == "/etc/netplan/30-wifis-dhcp.yaml" ]]; then
+			return 1
+		fi
+		return "$rc"
+	}
+	rollback_netplan_change
+	assert_eq "previous" "$(cat /etc/netplan/30-wifis-dhcp.yaml)" "restore renamed the backup into place despite the reported failure"
+	assert_file "/etc/netplan/30-wifis-dhcp.yaml.firstlogin-backup.42" "backup survives a restore that reported failure"
+	grep -q "netplan apply" "$SHIMLOG"
+	assert_eq 0 "$?" "restored configuration reapplied"
+	sandbox_result
+')
+report "failed restore keeps the backup and the restored file" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+
 # --- netmask conversion -----------------------------------------------------
 out=$(sandbox_run '
 	assert_eq "24" "$(mask2cidr 255.255.255.0)" "valid mask converts"

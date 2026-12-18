@@ -147,22 +147,54 @@ clear_netplan_rollback() {
 	NETPLAN_ROLLBACK_LEGACY_BACKUP=""
 }
 
+restore_netplan_file() { # backup target
+	# Reinstall a backup as the live configuration from a staged copy.
+	# atomic_write renames its source onto the destination before it syncs
+	# the result, so restoring from the backup itself would consume the
+	# only copy of the working configuration before the sync outcome is
+	# known. The staged copy keeps the backup in place through every
+	# failure: it is removed only once the restore is durable, and its
+	# path is reported otherwise so the operator can retry by hand.
+	local backup=${1-} target=${2-} tmp
+	if [[ ! -f "${backup}" ]]; then
+		echo "Error: backup ${backup} vanished; cannot restore ${target}." >&2
+		return 1
+	fi
+	tmp=$(mktemp "${target}.restore.XXXXXXXX") || {
+		echo "Error: cannot stage the restore of ${target}; the backup is kept at ${backup}." >&2
+		return 1
+	}
+	if ! cp -p -- "${backup}" "${tmp}"; then
+		rm -f -- "${tmp}"
+		echo "Error: cannot stage the restore of ${target}; the backup is kept at ${backup}." >&2
+		return 1
+	fi
+	if ! atomic_write "${tmp}" "${target}" 600; then
+		rm -f -- "${tmp}"
+		echo "Error: restoring ${target} failed; the backup is kept at ${backup}." >&2
+		return 1
+	fi
+	rm -f -- "${backup}"
+	return 0
+}
+
 rollback_netplan_change() {
 	# Restore the previous Netplan state: the candidate is replaced by its
 	# backup (or removed when there was none), a removed legacy default is
 	# put back, and the restored configuration is applied. Safe to call
-	# with nothing registered. A restore that cannot be written keeps the
-	# backup file instead of destroying the last copy of the working
-	# configuration.
+	# with nothing registered. A restore that cannot be completed keeps
+	# the backup file and reports its path instead of destroying the last
+	# copy of the working configuration.
 	[[ -z "${NETPLAN_ROLLBACK_TARGET}" ]] && return 0
 	if [[ -n "${NETPLAN_ROLLBACK_BACKUP}" && -f "${NETPLAN_ROLLBACK_BACKUP}" ]]; then
-		atomic_write "${NETPLAN_ROLLBACK_BACKUP}" "${NETPLAN_ROLLBACK_TARGET}" 600 || rm -f -- "${NETPLAN_ROLLBACK_TARGET}"
+		restore_netplan_file "${NETPLAN_ROLLBACK_BACKUP}" "${NETPLAN_ROLLBACK_TARGET}" \
+			|| echo "Error: check /etc/netplan by hand; the previous configuration is in the kept backup." >&2
 	else
 		rm -f -- "${NETPLAN_ROLLBACK_TARGET}"
 	fi
 	if [[ -n "${NETPLAN_ROLLBACK_LEGACY}" && -f "${NETPLAN_ROLLBACK_LEGACY_BACKUP}" ]]; then
-		atomic_write "${NETPLAN_ROLLBACK_LEGACY_BACKUP}" "${NETPLAN_ROLLBACK_LEGACY}" 600 \
-			|| echo "Error: restoring ${NETPLAN_ROLLBACK_LEGACY} failed; check /etc/netplan by hand." >&2
+		restore_netplan_file "${NETPLAN_ROLLBACK_LEGACY_BACKUP}" "${NETPLAN_ROLLBACK_LEGACY}" \
+			|| echo "Error: check ${NETPLAN_ROLLBACK_LEGACY} by hand; its backup is kept." >&2
 	fi
 	netplan apply || echo "Error: netplan apply failed while restoring the previous network configuration." >&2
 	clear_netplan_rollback
@@ -788,7 +820,8 @@ set_timezone_and_locales() {
 							# working configuration (e.g. one installed by a
 							# preset): restore the previous file and reapply it.
 							if [[ -n "${WIFI_PREV_FILE}" ]]; then
-								atomic_write "${WIFI_PREV_FILE}" "${_f}" 600 || rm -f -- "${_f}"
+								restore_netplan_file "${WIFI_PREV_FILE}" "${_f}" \
+									|| echo "Error: check /etc/netplan by hand; the previous Wi-Fi configuration is in the kept backup." >&2
 							else
 								rm -f -- "${_f}"
 							fi
