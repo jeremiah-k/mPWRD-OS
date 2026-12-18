@@ -20,15 +20,15 @@ jobs:
       matrix:
         include:
           - config: ebyte-ecb41-pge
-            armbian_ref: 5329e6649cdd92dbd0c32fc54b5e6a3d449f6d0c # RK3506 CMA fix
+            armbian_ref: v26.11.0-trunk.118 # RK3506 rkr7.2
           - config: forlinx-ok3506-s12
-            armbian_ref: 5329e6649cdd92dbd0c32fc54b5e6a3d449f6d0c # RK3506 CMA fix
+            armbian_ref: v26.11.0-trunk.118 # RK3506 rkr7.2
           - config: luckfox-lyra-plus
-            armbian_ref: 5329e6649cdd92dbd0c32fc54b5e6a3d449f6d0c # RK3506 CMA fix
+            armbian_ref: v26.11.0-trunk.118 # RK3506 rkr7.2
           - config: luckfox-lyra-ultra-w
-            armbian_ref: 5329e6649cdd92dbd0c32fc54b5e6a3d449f6d0c # RK3506 CMA fix
+            armbian_ref: v26.11.0-trunk.118 # RK3506 rkr7.2
           - config: luckfox-lyra-zero-w
-            armbian_ref: 5329e6649cdd92dbd0c32fc54b5e6a3d449f6d0c # RK3506 CMA fix
+            armbian_ref: v26.11.0-trunk.118 # RK3506 rkr7.2
           - config: luckfox-pico-max
             armbian_ref: v26.08 # Stable branch
           - config: luckfox-pico-mini
