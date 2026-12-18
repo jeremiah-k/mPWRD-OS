@@ -741,7 +741,11 @@ set_timezone_and_locales() {
 						# the unproven candidate in place.
 						register_netplan_rollback "${_f}" "${WIFI_PREV_FILE}" "" ""
 						local wifi_tmp
-						wifi_tmp=$(mktemp "${_f}.tmp.XXXXXXXX") || return 1
+						# A staging failure on this or a later attempt must not
+						# leave an unproven candidate installed: a previous
+						# attempt of this wizard may already hold the live
+						# Netplan file. Roll it back before reporting failure.
+						wifi_tmp=$(mktemp "${_f}.tmp.XXXXXXXX") || { rollback_netplan_change; return 1; }
 						if cat <<- EOF > "${wifi_tmp}"
 						# Created by Armbian firstlogin script
 						network:
@@ -754,9 +758,10 @@ set_timezone_and_locales() {
 						          password: $(yaml_quote "${password}")
 						EOF
 						then
-							atomic_write "${wifi_tmp}" "${_f}" 600 || return 1
+							atomic_write "${wifi_tmp}" "${_f}" 600 || { rollback_netplan_change; return 1; }
 						else
 							rm -f "${wifi_tmp}"
+							rollback_netplan_change
 							return 1
 						fi
 

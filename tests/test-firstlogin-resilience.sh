@@ -76,6 +76,21 @@ exit "${LOCALEGEN_STATUS:-0}"'
 shim netplan '#!/bin/sh
 printf "netplan %s\n" "$*" >> "$SHIMLOG"
 exit "${NETPLAN_STATUS:-0}"'
+# mktemp passthrough with a failure trigger for Wi-Fi wizard staging: the
+# Nth staging call for the wizard's candidate file fails, simulating an
+# unwritable staging directory on a later attempt. WIFI_MKTEMP_FAIL_AT=0
+# (the default) never triggers.
+shim mktemp '#!/bin/sh
+case "${1:-}" in
+	/etc/netplan/30-wifis-dhcp.yaml.tmp.*)
+		mkdir -p /var/lib/mpwrd 2>/dev/null
+		n=$(cat /var/lib/mpwrd/.wifi-mktemp-count 2>/dev/null || echo 0)
+		n=$((n + 1))
+		printf "%s" "$n" > /var/lib/mpwrd/.wifi-mktemp-count
+		[ "${WIFI_MKTEMP_FAIL_AT:-0}" -gt 0 ] && [ "$n" -ge "$WIFI_MKTEMP_FAIL_AT" ] && exit 1
+		;;
+esac
+exec /usr/bin/mktemp "$@"'
 shim ip '#!/bin/sh
 case "$*" in
 	link\ set*) exit 0 ;;
@@ -729,6 +744,44 @@ out=$(CURL_CONFIG="$curlcfg" IP_LINK_OUTPUT='2: eth0: <BROADCAST,MULTICAST,UP,LO
 	sandbox_result
 ')
 report "wifi preset stages secrets 0600 with quoted ssid" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+
+# --- wifi wizard staging failures --------------------------------------------
+# The geolocation endpoints answer per case: ipinfo stays empty so the
+# wizard branch runs, and the run returns before geolocation is consulted.
+wizardcfg="${SANDBOX}/curl-wizard.cfg"
+{
+	printf 'case "$*" in\n'
+	printf '\t*ipinfo.io*) exit 0 ;;\n'
+	printf '\t*ipwho.is*) exit 0 ;;\n'
+	printf 'esac\nexit 1\n'
+} > "$wizardcfg"
+# Attempt 1 installs an unproven candidate whose empty password skips the
+# link probes; attempt 2 fails to stage. The unproven candidate must not
+# survive the early return: the previous configuration (or nothing) is
+# restored and reapplied before the failure is reported.
+out=$(CURL_CONFIG="$wizardcfg" IW_DEV_OUTPUT='phy0\n\tInterface wlan0' IW_SCAN_OUTPUT='SSID: Lab\nSSID: East' WIFI_MKTEMP_FAIL_AT=2 sandbox_run '
+	set_timezone_and_locales < <(printf "y\n1\n\n1\n\n") > /dev/null 2>&1
+	assert_eq 1 "$?" "staging failure on the second attempt fails the wizard"
+	assert_no_file /etc/netplan/30-wifis-dhcp.yaml "unproven candidate removed on staging failure"
+	assert_eq "2" "$(grep -Fc "netplan apply" "$SHIMLOG")" "install and restore each applied once"
+	assert_eq "" "$(find /etc/netplan -name "*.tmp.*" -o -name "*.firstlogin-backup.*" -o -name "*.restore.*")" "no staging or backup leftovers"
+	sandbox_result
+')
+report "wizard staging failure removes the unproven candidate" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
+
+# The same failure with a preset-installed file must put the preset's
+# configuration back instead of leaving the unproven candidate live.
+out=$(CURL_CONFIG="$wizardcfg" IW_DEV_OUTPUT='phy0\n\tInterface wlan0' IW_SCAN_OUTPUT='SSID: Lab\nSSID: East' WIFI_MKTEMP_FAIL_AT=2 sandbox_run '
+	printf "preset-wifi\n" > /etc/netplan/30-wifis-dhcp.yaml
+	set_timezone_and_locales < <(printf "y\n1\n\n1\n\n") > /dev/null 2>&1
+	assert_eq 1 "$?" "staging failure fails the wizard with a previous file"
+	assert_eq "preset-wifi" "$(cat /etc/netplan/30-wifis-dhcp.yaml)" "previous configuration restored"
+	assert_eq "" "$(find /etc/netplan -name "*.tmp.*" -o -name "*.firstlogin-backup.*" -o -name "*.restore.*")" "no staging or backup leftovers"
+	grep -q "netplan apply" "$SHIMLOG"
+	assert_eq 0 "$?" "restored configuration reapplied"
+	sandbox_result
+')
+report "wizard staging failure restores a preset wifi configuration" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"
 
 
 # --- shell menu -------------------------------------------------------------
