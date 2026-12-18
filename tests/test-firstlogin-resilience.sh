@@ -516,6 +516,7 @@ out=$(CURL_CONFIG="$curlcfg" CURL_ARGS_LOG="$argslog" sandbox_run '
 	assert_eq "2" "$(grep -cx -- "--proto-redir" "$CURL_ARGS_LOG")" "both downloads pin redirects to https"
 	assert_eq "2" "$(grep -cx "=https" "$CURL_ARGS_LOG")" "https is the only redirect protocol"
 	assert_eq "2" "$(grep -cx -- "-o" "$CURL_ARGS_LOG")" "both downloads stage through a curl output file"
+	assert_eq "2" "$(grep -cx -- "--disable" "$CURL_ARGS_LOG")" "both downloads ignore the curl default configuration"
 	sandbox_result
 ')
 report "downloads pin redirects to https and stage their output" "$?" ; [[ -n "$out" ]] && printf '%s\n' "$out"

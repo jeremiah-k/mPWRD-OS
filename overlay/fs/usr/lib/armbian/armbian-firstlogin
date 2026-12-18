@@ -315,7 +315,9 @@ fetch_authorized_keys() {
 			return 1 ;;
 	esac
 	tmp=$(mktemp "${dest}.tmp.XXXXXXXX") || return 1
-	if ! curl --fail --silent --show-error --location --retry 2 --retry-max-time 60 \
+	# --disable first: a /root/.curlrc must not weaken the authenticated
+	# transport trusted key material travels over.
+	if ! curl --disable --fail --silent --show-error --location --retry 2 --retry-max-time 60 \
 		--connect-timeout 3 --max-time 30 --proto-redir =https \
 		-o "${tmp}" "${url}"; then
 		rm -f -- "${tmp}"
@@ -346,7 +348,9 @@ fetch_preset_configuration() {
 			return 1 ;;
 	esac
 	tmp=$(mktemp "/root/.not_logged_in_yet.tmp.XXXXXXXX") || return 1
-	if ! curl --fail --silent --show-error --location --retry 2 --retry-max-time 60 \
+	# --disable first: a /root/.curlrc must not weaken the authenticated
+	# transport a preset sourced as root travels over.
+	if ! curl --disable --fail --silent --show-error --location --retry 2 --retry-max-time 60 \
 		--connect-timeout 3 --max-time 30 --proto-redir =https \
 		-o "${tmp}" "${url}"; then
 		rm -f -- "${tmp}"
