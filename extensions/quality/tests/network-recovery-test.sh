@@ -133,6 +133,10 @@ case "${cmd}" in
 			connection.connection.autoconnect) profile_query 4 "${name}" ;;
 			connection.connection.type) profile_query 2 "${name}" ;;
 			connection.connection.interface-name) profile_query 3 "${name}" ;;
+			# GENERAL.STATE of the profile itself: activated/activating/
+			# deactivating only while an instance exists somewhere, empty
+			# when the profile is inactive everywhere.
+			connection.GENERAL.STATE) profile_query 6 "${name}" ;;
 			*) unsupported "$@" ;;
 		esac
 		;;
@@ -145,6 +149,9 @@ case "${cmd}" in
 		[[ "${1:-}" == "up" && "${2:-}" == "uuid" ]] || unsupported "$@"
 		printf 'connection %s\n' "$*" >> "${NM_ACTIONS}"
 		[[ -n "${MPWRD_TEST_FAIL_UP:-}" ]] && exit 1
+		# Fail the activation for one device only: recovery must try the
+		# next eligible device instead of giving up for the tick.
+		[[ "${MPWRD_TEST_FAIL_UP_IFNAME:-}" == "${5:-}" ]] && exit 1
 		;;
 	device)
 		printf 'device %s\n' "$*" >> "${NM_ACTIONS}"
@@ -170,9 +177,10 @@ add_device() { # dev type state devauto
 	printf '%s:%s:%s:%s\n' "$1" "$2" "$3" "$4" >> "${NM_DEVICES}"
 }
 
-add_profile() { # id type ifname autoconnect
-	# Column 5 mirrors connection.uuid.
-	printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$1" >> "${NM_PROFILES}"
+add_profile() { # id type ifname autoconnect [general-state]
+	# Column 5 mirrors connection.uuid; column 6 is the profile's
+	# GENERAL.STATE (empty for an inactive profile).
+	printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$1" "${5:-}" >> "${NM_PROFILES}"
 }
 
 write_config() { # config lines as arguments
@@ -188,6 +196,7 @@ run_recovery() { # $1: stat uid the stub should report ("" keeps the real uid)
 	MPWRD_NET_RECOVERY_CONFIG="${CONFIG_FILE}" \
 		MPWRD_TEST_STAT_UID="${1:-}" \
 		MPWRD_TEST_FAIL_UP="${MPWRD_TEST_FAIL_UP:-}" \
+		MPWRD_TEST_FAIL_UP_IFNAME="${MPWRD_TEST_FAIL_UP_IFNAME:-}" \
 		MPWRD_TEST_MESSAGES="${NM_MESSAGES}" \
 		NM_DEVICES="${NM_DEVICES}" \
 		NM_PROFILES="${NM_PROFILES}" \
@@ -367,6 +376,55 @@ unset MPWRD_TEST_FAIL_UP
 expect_action_count 1 "activation failure tolerated"
 expect_message "activation failed" "activation failure tolerated"
 pass "activation failure tolerated"
+
+# A profile with an active instance elsewhere is left alone: re-activating
+# a single-connect profile would disconnect the working instance (Network-
+# Manager takes the profile over on the new device).
+reset_fixtures
+add_device "wlan0" "wifi" "100 (connected)" "yes"
+add_device "wlan1" "wifi" "30 (disconnected)" "yes"
+add_profile "${P_WIFI}" "802-11-wireless" "" "yes" "activated"
+write_config "${P_WIFI}"
+run_recovery "0"
+expect_no_actions "active profile elsewhere is never re-activated"
+expect_message "activated elsewhere" "active profile is reported"
+expect_no_device_commands "active profile elsewhere"
+pass "profile active elsewhere left alone"
+
+# The same guard covers an activation that is still starting elsewhere.
+reset_fixtures
+add_device "wlan0" "wifi" "100 (connecting)" "yes"
+add_device "wlan1" "wifi" "30 (disconnected)" "yes"
+add_profile "${P_WIFI}" "802-11-wireless" "" "yes" "activating"
+write_config "${P_WIFI}"
+run_recovery "0"
+expect_no_actions "activating profile elsewhere is never re-activated"
+expect_message "activating elsewhere" "activating profile is reported"
+pass "profile activating elsewhere left alone"
+
+# A profile with no instance anywhere stays eligible (empty GENERAL.STATE).
+reset_fixtures
+add_device "wlan0" "wifi" "100 (connected)" "yes"
+add_device "wlan1" "wifi" "30 (disconnected)" "yes"
+add_profile "${P_WIFI}" "802-11-wireless" "" "yes" ""
+write_config "${P_WIFI}"
+run_recovery "0"
+expect_action "connection up uuid ${P_WIFI} ifname wlan1" "inactive profile recovered"
+pass "inactive profile stays eligible"
+
+# One device rejecting the profile must not stop the search: a MAC-bound
+# profile without connection.interface-name is offered every eligible
+# device, and NetworkManager rejects the ones it does not match.
+reset_fixtures
+add_device "eth0" "ethernet" "30 (disconnected)" "yes"
+add_device "eth1" "ethernet" "30 (disconnected)" "yes"
+add_profile "${P_WIRED}" "802-3-ethernet" "" "yes"
+write_config "${P_WIRED}"
+MPWRD_TEST_FAIL_UP_IFNAME=eth0 run_recovery "0"
+expect_action "connection up uuid ${P_WIRED} ifname eth0" "rejected device attempted"
+expect_action "connection up uuid ${P_WIRED} ifname eth1" "next eligible device tried"
+expect_action_count 2 "both eligible devices attempted"
+pass "rejected activation does not stop the search"
 
 # A symlinked config is refused even when its target is a plain root-owned
 # file: the opt-in must be the file itself, not a path to it.
